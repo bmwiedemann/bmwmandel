@@ -16,10 +16,13 @@ Add `--double` to the command for the AVX-512 path (about 4 s of iteration).
 
 | input | action |
 |---|---|
-| mouse wheel | zoom in/out by `--zoom` % per notch (default 20) around the pointer |
-| left drag | pan |
+| mouse wheel up | zoom in by `--zoom` % per notch (default 20) around the pointer |
+| mouse wheel down | zoom out back along the zoom history (independent of the pointer); past its start, around the pointer |
+| left drag | pan (starts a new zoom history) |
 | `+` / `-` | double / halve max iterations (default `--iter 1000`) |
 | `1` `2` `3` | precision: double (AVX-512, the default) / float / x87 |
+| `c` | shading near the set: dark (default) / light / off (original colours) |
+| `[` / `]` | shading distance threshold ÷/× 1.5 (default `--de-px 1`) |
 | `r` | reset view |
 | `p` | print the matching `mandel` command for a hi-res render of this view |
 | `s` | save the screen as PNG (centre and width in the filename), also prints the command |
@@ -42,6 +45,58 @@ never covers anything. Once the target is finished, the screen shows exactly tha
 Zooming stops at the precision limit of the
 chosen arithmetic (around 1e-16 relative for double and x87, since c is a double; around
 1e-7 for float).
+
+### Zoom history: zooming out without recomputing
+
+While you zoom in, the viewer records the path of views. There's a keyframe at every
+factor 2 of zoom, and one at the start of the path. When the render thread is idle, it
+renders the missing keyframes in the background. Any screen render or wheel event cancels
+that work, and it resumes band by band afterwards. Keyframes are stored as RGB in system
+RAM (W×H×3 bytes). Zooming out walks back along the recorded path, whatever the pointer
+position. The screen is then always covered by a stored keyframe, magnified at most 2×,
+so no computation is needed to zoom out. A fresh screen render still runs and sharpens the
+image when you stop.
+
+* **Memory:** about 24 MB per level at 3840×2160 (6 MB at 1920×1080). Double precision
+  allows about 44 levels, so the history never grows beyond about 1.1 GB at 4K. The window
+  title shows the history state, e.g. `history 12/12 levels 290 MB`.
+* **Zooming in after a partial unzoom:** this drops the deeper part of the history. The new
+  zoom is kept inside the current view, so the path stays nested.
+* **Past the start:** zooming out beyond the start zooms around the pointer and extends the
+  history backward.
+* **New path:** panning, `r` and resizing the window start a new history.
+* **Parameter changes:** changing iterations, precision or shading re-renders the keyframes
+  in the background.
+* **Drawing order:** layers that would be magnified more than 2× are drawn beneath the
+  keyframes.
+
+## Shading near the set (distance estimate)
+
+Close to the set, the escape count jumps by dozens of iterations from one pixel to the
+next. With 70 hue units per iteration, the colours there are effectively random. They
+also change with every sub-pixel shift, which is the flicker you see while zooming, and
+blending them for scaling or anti-aliasing turns them gray. Combining sub-samples per pixel
+(mean, median, circular hue mean) does not help, because the value itself is chaotic.
+
+The colour bands are spaced roughly by the distance to the set. So the pixels where bands
+can't be resolved are exactly those closer to the set than about one pixel. The kernels
+therefore also iterate the derivative dz/dc and estimate the distance at escape:
+DE = |z| ln|z| / |dz|. Pixels with DE < `--de-px` pixels fade to black (`dark`) or white
+(`light`), in proportion to DE. Everything else keeps its exact original colour, and the
+escape counts are bit-identical to the plain kernels.
+
+Measured on a seahorse-valley view (mean RGB change when the view shifts by 0.4 px):
+
+| method | flicker | |
+|---|---|---|
+| original colours | 27.5 | saturated, random |
+| 4×4 supersampled average | 9.3 | stable but gray |
+| distance shading, 1 sample/pixel | 3.4 | stable, hue and saturation kept where bands are resolved |
+
+It costs about 1.6× the iteration time. It isn't available with `--float`, because the
+derivative overflows single precision. The batch renderer supports it too
+(`mandel --shade dark|light --de-px F`, threshold in output pixels), and the command
+printed by `p` includes it.
 
 ## How the 2007 PNGs were made (reverse-engineered)
 

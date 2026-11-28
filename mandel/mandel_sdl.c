@@ -2,11 +2,15 @@
  * mandel_sdl.c - interactive full-screen Mandelbrot viewer (SDL3), using the
  * same kernels and palette as the batch renderer (mandel_core.h).
  *
- *   mouse wheel      zoom in/out by --zoom percent, keeping the point under
- *                    the pointer fixed (animated)
- *   left drag        pan
+ *   mouse wheel up   zoom in by --zoom percent, keeping the point under the
+ *                    pointer fixed (animated)
+ *   mouse wheel down zoom out back along the zoom history (pointer ignored);
+ *                    past its start, around the pointer
+ *   left drag        pan (starts a new zoom history)
  *   + / -            double / halve max iterations
  *   1 / 2 / 3        precision: double (AVX-512) / float (AVX-512) / x87 80-bit
+ *   c                shading near the set: dark / light / off (original colours)
+ *   [ / ]            shading distance threshold smaller / larger
  *   r                reset view
  *   p                print the equivalent `mandel` command for a hi-res render
  *   s                save the current image to a PNG (coordinates in the name)
@@ -26,6 +30,16 @@
  * When a render finishes, or is cancelled by a new target, its finished bands
  * are baked into a new layer (render-to-texture), so no work is thrown away
  * and there is never a coarser-than-before preview.
+ *
+ * Zoom history ("path"): zooming in records the views passed through as a
+ * chain of nested views, with a keyframe at every factor 2 of zoom (integer
+ * level s = log2(home scale / scale)) and at the path start.  The render
+ * thread fills the keyframe images in the background when idle; they are kept
+ * as RGB in system RAM (W*H*3 bytes each, about 44 levels at most with double
+ * precision).  Zooming out walks back along the path (independent of the
+ * pointer), so it needs no new computation and never stretches a pixel by more
+ * than 2x.  Zooming in at the pointer truncates the path beyond the current
+ * position; panning, 'r' and resizing start a new path.
  */
 #define _GNU_SOURCE
 #include <SDL3/SDL.h>
@@ -53,7 +67,25 @@ typedef struct {
     view_t v;
     int maxit, prec;
     int focus_row;       /* render bands starting from this row */
+    int shade;           /* SHADE_*: colour pixels by distance estimate */
+    double de_px;        /* distance (in pixels) below which pixels fade */
+    int bg_node;         /* 0: foreground (screen); else id of a path keyframe */
 } job_t;
+
+/* shading of sub-pixel structure near the set (distance estimate, see
+   mandel_core.h): off = original colours (random-looking near the set),
+   dark = fade to black, light = fade to white */
+enum { SHADE_OFF, SHADE_DARK, SHADE_LIGHT };
+static const char *shadename[] = {"off", "dark", "light"};
+
+static inline uint32_t shade_px(uint32_t c, unsigned w, int mode)
+{
+    if (w >= 255) return c;
+    unsigned r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+    if (mode == SHADE_DARK) { r = r * w / 255; g = g * w / 255; b = b * w / 255; }
+    else { unsigned k = 255 * (255 - w); r = (r * w + k) / 255; g = (g * w + k) / 255; b = (b * w + k) / 255; }
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
 
 /* ---- shared state between UI thread and render thread ---- */
 static int W, H, NB;              /* render size in pixels, number of bands */
@@ -67,10 +99,41 @@ static int quit_flag;             /* mtx */
 /* published state (mtx): */
 static int pub_gen = -1;          /* generation the bands in pix belong to */
 static view_t pub_view;
-static int pub_maxit, pub_prec;
+static int pub_maxit, pub_prec, pub_shade;
+static double pub_de_px;
 static unsigned char pub_done[MAXBANDS];
 static int pub_serial;            /* bumped whenever pix changes */
 static double pub_time;           /* seconds for the finished render */
+
+/* path nodes (zoom history).  The list and the image fields are modified
+   under mtx; the render thread looks nodes up by id under mtx only. */
+typedef struct {
+    int id;
+    double s;            /* zoom level, log2(dref / v.d) */
+    view_t v;
+    int need;            /* keyframe: an image is wanted (else just a path vertex) */
+    uint8_t *img;        /* W*H*3 RGB, NULL until a render starts */
+    unsigned char *done; /* NB band flags */
+    int ndone, complete;
+    int maxit, prec, shade; double de_px; /* parameters img is rendered with */
+} node_t;
+#define MAXNODES 512
+static node_t *nodes[MAXNODES];
+static int nnodes, node_next_id = 1;
+static size_t hist_bytes;        /* RAM used by keyframe images */
+static int thread_idle;          /* mtx: render thread waits for work */
+static int taken_gen = -1;       /* mtx: generation the thread last picked up */
+
+static node_t *find_node(int id) /* mtx held */
+{
+    for (int i = 0; i < nnodes; i++) if (nodes[i]->id == id) return nodes[i];
+    return NULL;
+}
+
+static int node_params_match(const node_t *n, const job_t *j)
+{
+    return n->maxit == j->maxit && n->prec == j->prec && n->shade == j->shade && n->de_px == j->de_px;
+}
 
 static uint32_t *palette;         /* ARGB per iteration count; only the render thread */
 static int pal_maxit = -1;
@@ -85,27 +148,37 @@ static void build_palette(int maxit)
     pal_maxit = maxit;
 }
 
+static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slow renders */
+
 static int render_thread(void *arg)
 {
     (void)arg;
     itype *it = malloc(sizeof(itype) * W * BAND);
+    uint8_t *wt = malloc((size_t)W * BAND);
     uint32_t *band = malloc(sizeof(uint32_t) * W * BAND);
     int last = -1;
 
     for (;;) {
         SDL_LockMutex(mtx);
+        thread_idle = 1;
         while (!quit_flag && req_gen == last) SDL_WaitCondition(cond, mtx);
+        thread_idle = 0;
         if (quit_flag) { SDL_UnlockMutex(mtx); break; }
         job_t job = req;
-        int gen = last = req_gen;
-        pub_gen = gen; pub_view = job.v; pub_time = 0;
-        pub_maxit = job.maxit; pub_prec = job.prec;
-        memset(pub_done, 0, sizeof pub_done);
-        pub_serial++;
+        int gen = last = taken_gen = req_gen;
+        const int bg = job.bg_node;
+        if (!bg) {
+            pub_gen = gen; pub_view = job.v; pub_time = 0;
+            pub_maxit = job.maxit; pub_prec = job.prec; pub_shade = job.shade; pub_de_px = job.de_px;
+            memset(pub_done, 0, sizeof pub_done);
+            pub_serial++;
+        }
         SDL_UnlockMutex(mtx);
 
         Uint64 t0 = SDL_GetPerformanceCounter();
         rowfn_t rowfn = pick_rowfn(job.prec);
+        rowdefn_t rowde = job.shade ? pick_rowdefn(job.prec) : NULL;
+        const double inv_thr = 1.0 / (job.de_px * job.v.d);
         build_palette(job.maxit);
         const view_t v = job.v;
 
@@ -118,6 +191,14 @@ static int render_thread(void *arg)
             if (b < 0 || b >= NB) { if (k > 2 * NB) break; continue; }
             done++;
             int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND;
+            if (bg) { /* keyframe: skip bands rendered earlier (resumed job) */
+                SDL_LockMutex(mtx);
+                node_t *nd = find_node(bg);
+                int skip = nd && node_params_match(nd, &job) ? nd->done[b] : -1;
+                SDL_UnlockMutex(mtx);
+                if (skip < 0) break;   /* node gone or parameters changed */
+                if (skip) continue;
+            }
             /* rows are split into chunks so all threads stay busy (load balance) */
             const int CH = 256, nch = (W + CH - 1) / CH;
 #pragma omp parallel for schedule(dynamic, 1)
@@ -125,12 +206,35 @@ static int render_thread(void *arg)
                 if (atomic_load_explicit(&cur_gen, memory_order_relaxed) != gen) continue;
                 int j = t / nch, x0 = (t % nch) * CH, len = W - x0 < CH ? W - x0 : CH;
                 itype *r = it + (long)j * W + x0;
-                rowfn(v.xl, v.d, x0, len, v.yt - (double)(y0 + j) * v.d, job.maxit, r);
                 uint32_t *o = band + (long)j * W + x0;
-                for (int i = 0; i < len; i++) o[i] = palette[r[i]];
+                double y = v.yt - (double)(y0 + j) * v.d;
+                if (rowde) {
+                    uint8_t *wr = wt + (long)j * W + x0;
+                    rowde(v.xl, v.d, x0, len, y, job.maxit, r, wr, inv_thr);
+                    for (int i = 0; i < len; i++)
+                        o[i] = r[i] >= job.maxit ? palette[r[i]] : shade_px(palette[r[i]], wr[i], job.shade);
+                } else {
+                    rowfn(v.xl, v.d, x0, len, y, job.maxit, r);
+                    for (int i = 0; i < len; i++) o[i] = palette[r[i]];
+                }
             }
+            if (slow_us) SDL_DelayNS((Uint64)slow_us * 1000); /* testing aid */
             if (atomic_load(&cur_gen) != gen) break;
             SDL_LockMutex(mtx);
+            if (bg) {
+                node_t *nd = find_node(bg);
+                if (nd && node_params_match(nd, &job) && !nd->done[b]) {
+                    uint8_t *q = nd->img + (size_t)y0 * W * 3;
+                    for (long i = 0; i < (long)W * nb; i++) {
+                        uint32_t c = band[i];
+                        q[3 * i] = c >> 16; q[3 * i + 1] = c >> 8; q[3 * i + 2] = c;
+                    }
+                    nd->done[b] = 1;
+                    if (++nd->ndone == NB) nd->complete = 1;
+                }
+                SDL_UnlockMutex(mtx);
+                continue;
+            }
             memcpy(pix + (long)y0 * W, band, sizeof(uint32_t) * W * nb);
             pub_done[b] = 1;
             if (done == NB)
@@ -139,18 +243,19 @@ static int render_thread(void *arg)
             SDL_UnlockMutex(mtx);
         }
     }
-    free(it); free(band);
+    free(it); free(wt); free(band);
     return 0;
 }
 
-static void submit(const job_t *j)
+static int submit(const job_t *j)
 {
     SDL_LockMutex(mtx);
     req = *j;
-    req_gen++;
+    int g = ++req_gen;
     atomic_store(&cur_gen, req_gen);
     SDL_SignalCondition(cond);
     SDL_UnlockMutex(mtx);
+    return g;
 }
 
 /* ---- textures and size-dependent buffers ---- */
@@ -159,13 +264,19 @@ static SDL_Thread *th;
    so that zooming in fast (display lagging behind the finished target) still
    has the wider old image for the screen border. */
 #define NL 6
-typedef struct { SDL_Texture *t; view_t v; int maxit, prec, valid; unsigned age; } layer_t;
+typedef struct { SDL_Texture *t; view_t v; int maxit, prec, shade, valid; unsigned age; double de_px; } layer_t;
 static layer_t layers[NL];
 static unsigned layer_age;
 static SDL_Texture *cur;
 static int cur_gen_tex = -1;      /* generation whose bands are in cur */
 static view_t cur_view;
-static int cur_maxit, cur_prec;
+static int cur_maxit, cur_prec, cur_shade;
+static double cur_de_px;
+/* GPU texture cache for keyframe images (only the few around the current
+   zoom level are needed on screen) */
+#define NTC 6
+static struct { SDL_Texture *t; int id; unsigned lru; } tcache[NTC];
+static unsigned tc_clock;
 static unsigned char cur_up[MAXBANDS]; /* bands uploaded into cur */
 static int cur_nup;               /* number of uploaded bands */
 static int cur_baked;             /* cur already baked into a layer */
@@ -209,6 +320,14 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
     }
     if (cur) SDL_DestroyTexture(cur);
     cur = mktex(ren, SDL_TEXTUREACCESS_STREAMING, SDL_BLENDMODE_NONE); /* bands are opaque */
+    for (int i = 0; i < NTC; i++) {
+        if (tcache[i].t) SDL_DestroyTexture(tcache[i].t);
+        tcache[i].t = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, W, H);
+        if (!tcache[i].t) { fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError()); exit(1); }
+        SDL_SetTextureScaleMode(tcache[i].t, SDL_SCALEMODE_LINEAR);
+        SDL_SetTextureBlendMode(tcache[i].t, SDL_BLENDMODE_NONE);
+        tcache[i].id = 0;
+    }
     free(pix);
     pix = calloc((size_t)W * H, sizeof(uint32_t));
     pub_gen = -1; pub_serial++;
@@ -235,31 +354,38 @@ static void draw_bands(SDL_Renderer *ren, view_t v)
         int e = b;
         while (e + 1 < NB && cur_up[e + 1]) e++;
         int y0 = b * BAND, y1 = (e + 1) * BAND < H ? (e + 1) * BAND : H;
-        SDL_FRect src = { 0, (float)y0, (float)W, (float)(y1 - y0) };
-        SDL_FRect dst = { p.x, p.y + y0 * k, p.w, (y1 - y0) * k };
+        /* linear filtering would blend in the (stale) row next to a run of
+           bands: inset such edges by half a texel */
+        float t0 = y0 > 0 ? y0 + 0.5f : 0, t1 = y1 < H ? y1 - 0.5f : (float)H;
+        SDL_FRect src = { 0, t0, (float)W, t1 - t0 };
+        SDL_FRect dst = { p.x, p.y + t0 * k, p.w, (t1 - t0) * k };
         SDL_RenderTexture(ren, cur, &src, &dst);
         b = e;
     }
 }
 
-/* draw all layers into view v: layers computed with other parameters first
-   (stale, only better than nothing), then matching ones; within each group
-   oldest first, so the newest -- closest to the target view -- is on top.
-   Uncovered parts of a layer are transparent and let older layers show. */
-static void draw_layers(SDL_Renderer *ren, view_t v, int maxit, int prec)
+/* draw a selection of the layers into view v, oldest first, so the newest --
+   closest to the target view -- is on top.  Uncovered parts of a layer are
+   transparent and let older layers show.
+     LS_STALE      layers computed with other parameters (only better than nothing)
+     LS_STRETCHED  matching layers that would be magnified more than 2x
+     LS_SHARP      matching layers magnified at most 2x
+     LS_MATCHING   all matching layers */
+enum { LS_STALE, LS_STRETCHED, LS_SHARP, LS_MATCHING };
+static void draw_layers(SDL_Renderer *ren, view_t v, const job_t *j, int sel)
 {
     int idx[NL], n = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        int first = n;
-        for (int i = 0; i < NL; i++) {
-            if (!layers[i].valid) continue;
-            int match = layers[i].maxit == maxit && layers[i].prec == prec;
-            if (match == pass) idx[n++] = i;
-        }
-        for (int a = first; a < n; a++) /* sort by age, oldest first */
-            for (int b = a + 1; b < n; b++)
-                if (layers[idx[b]].age < layers[idx[a]].age) { int t = idx[a]; idx[a] = idx[b]; idx[b] = t; }
+    for (int i = 0; i < NL; i++) {
+        if (!layers[i].valid) continue;
+        int match = layers[i].maxit == j->maxit && layers[i].prec == j->prec && layers[i].shade == j->shade
+                    && (!j->shade || layers[i].de_px == j->de_px);
+        int stretched = layers[i].v.d > 2.0001 * v.d;
+        if (sel == LS_STALE ? !match : !match ? 0 : sel == LS_MATCHING ? 1 : sel == LS_STRETCHED ? stretched : !stretched)
+            idx[n++] = i;
     }
+    for (int a = 0; a < n; a++) /* sort by age, oldest first */
+        for (int b = a + 1; b < n; b++)
+            if (layers[idx[b]].age < layers[idx[a]].age) { int t = idx[a]; idx[a] = idx[b]; idx[b] = t; }
     for (int k = 0; k < n; k++) {
         SDL_FRect r = place(layers[idx[k]].v, v);
         if (r.x > W || r.y > H || r.x + r.w < 0 || r.y + r.h < 0) continue;
@@ -281,10 +407,14 @@ static void bake(SDL_Renderer *ren)
     SDL_SetRenderTarget(ren, layers[slot].t);
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 0); /* transparent, never black */
     SDL_RenderClear(ren);
-    if (cur_nup < NB) draw_layers(ren, cur_view, cur_maxit, cur_prec);
+    if (cur_nup < NB) {
+        job_t cj = { .maxit = cur_maxit, .prec = cur_prec, .shade = cur_shade, .de_px = cur_de_px };
+        draw_layers(ren, cur_view, &cj, LS_STALE);
+        draw_layers(ren, cur_view, &cj, LS_MATCHING);
+    }
     draw_bands(ren, cur_view);
     SDL_SetRenderTarget(ren, NULL);
-    layers[slot] = (layer_t){ layers[slot].t, cur_view, cur_maxit, cur_prec, 1, ++layer_age };
+    layers[slot] = (layer_t){ layers[slot].t, cur_view, cur_maxit, cur_prec, cur_shade, 1, ++layer_age, cur_de_px };
     cur_baked = 1;
 }
 
@@ -312,6 +442,161 @@ static int views_close(view_t s, view_t t)
     /* less than 1/20 pixel anywhere on screen */
     double eps = 0.05 * t.d;
     return fabs(s.xl - t.xl) < eps && fabs(s.yt - t.yt) < eps && fabs(s.d - t.d) * (W + H) < eps;
+}
+
+/* ---- zoom history (path) ---- */
+static double dref;               /* scale of level 0 (the home view) */
+static double s_of(view_t v) { return log2(dref / v.d); }
+
+static node_t *node_new(double sl, view_t v, int need)
+{
+    node_t *n = calloc(1, sizeof *n);
+    n->id = node_next_id++; n->s = sl; n->v = v; n->need = need;
+    return n;
+}
+
+static void node_free(node_t *n)
+{
+    if (n->img) hist_bytes -= (size_t)W * H * 3;
+    free(n->img); free(n->done); free(n);
+}
+
+static void path_insert(node_t *n) /* keeps the list sorted by s */
+{
+    SDL_LockMutex(mtx);
+    if (nnodes == MAXNODES) { SDL_UnlockMutex(mtx); node_free(n); return; }
+    int i = nnodes;
+    while (i > 0 && nodes[i - 1]->s > n->s) { nodes[i] = nodes[i - 1]; i--; }
+    nodes[i] = n; nnodes++;
+    SDL_UnlockMutex(mtx);
+}
+
+static void path_remove_from(int k) /* drop nodes[k..] */
+{
+    SDL_LockMutex(mtx);
+    for (int i = k; i < nnodes; i++) node_free(nodes[i]);
+    if (k < nnodes) nnodes = k;
+    SDL_UnlockMutex(mtx);
+}
+
+static void path_reset(view_t v)   /* new path starting (and ending) at v */
+{
+    path_remove_from(0);
+    path_insert(node_new(s_of(v), v, 1));
+}
+
+/* view on the path at level sl: nested zoom between neighbouring nodes */
+static view_t path_view(double sl)
+{
+    if (sl <= nodes[0]->s) return nodes[0]->v;
+    for (int i = 0; i + 1 < nnodes; i++)
+        if (sl <= nodes[i + 1]->s)
+            return glide(nodes[i]->v, nodes[i + 1]->v, (sl - nodes[i]->s) / (nodes[i + 1]->s - nodes[i]->s));
+    return nodes[nnodes - 1]->v;
+}
+
+/* zooming in from path position (va, sa) to the nested view vb */
+static void path_extend_fwd(view_t va, double sa, view_t vb)
+{
+    double sb = s_of(vb);
+    /* drop everything beyond the current position (zooming in elsewhere), and
+       the previous tip vertex if we are standing on it: it is superseded */
+    int k = nnodes;
+    while (k > 0 && nodes[k - 1]->s > sa + 1e-12) k--;
+    if (k > 1 && !nodes[k - 1]->need && fabs(nodes[k - 1]->s - sa) <= 1e-12) k--;
+    path_remove_from(k);
+    /* keyframes at every integer level crossed, then the new tip */
+    for (double l = floor(sa) + 1; l <= sb + 1e-12; l++)
+        path_insert(node_new(l, glide(va, vb, (l - sa) / (sb - sa)), 1));
+    if (sb > nodes[nnodes - 1]->s + 1e-9) path_insert(node_new(sb, vb, 0));
+}
+
+/* zooming out beyond the start of the path to vn (which contains the start) */
+static void path_extend_back(view_t vn)
+{
+    double sn = s_of(vn), s0 = nodes[0]->s;
+    view_t v0 = nodes[0]->v;
+    /* the old start is superseded unless it is an integer level (or the only
+       node); the path stays nested without it */
+    if (nnodes > 1 && fabs(s0 - round(s0)) > 1e-9) {
+        SDL_LockMutex(mtx);
+        node_free(nodes[0]);
+        memmove(nodes, nodes + 1, sizeof(nodes[0]) * --nnodes);
+        SDL_UnlockMutex(mtx);
+    }
+    for (double l = ceil(sn + 1e-12); l < s0 - 1e-12; l++)
+        path_insert(node_new(l, glide(vn, v0, (l - sn) / (s0 - sn)), 1));
+    path_insert(node_new(sn, vn, 1));
+}
+
+/* parameters changed: all keyframe images must be re-rendered */
+static void path_invalidate_images(void)
+{
+    SDL_LockMutex(mtx);
+    for (int i = 0; i < nnodes; i++) {
+        node_t *n = nodes[i];
+        n->complete = 0; n->ndone = 0;
+        if (n->done) memset(n->done, 0, NB);
+    }
+    for (int i = 0; i < NTC; i++) tcache[i].id = 0;
+    SDL_UnlockMutex(mtx);
+}
+
+/* restrict v to lie inside outer (keeps the path nested) */
+static view_t clamp_inside(view_t v, view_t o)
+{
+    double maxx = o.xl + W * (o.d - v.d), miny = o.yt - H * (o.d - v.d);
+    if (v.xl < o.xl) v.xl = o.xl;
+    if (v.xl > maxx) v.xl = maxx;
+    if (v.yt > o.yt) v.yt = o.yt;
+    if (v.yt < miny) v.yt = miny;
+    return v;
+}
+
+/* next keyframe to render in the background: the nearest one at or above the
+   current position (coarser, needed first when zooming out), then deeper ones */
+static node_t *next_keyframe(double s_tgt, const job_t *j)
+{
+    node_t *best = NULL;
+    for (int i = 0; i < nnodes; i++) {
+        node_t *n = nodes[i];
+        if (!n->need || (n->complete && node_params_match(n, j))) continue;
+        if (n->s <= s_tgt + 1e-9) best = n;               /* last one <= s_tgt */
+        else if (!best) return n;
+    }
+    return best;
+}
+
+/* draw the keyframes relevant for view v: the finest complete one that still
+   covers it (magnified <= 2x) and up to two finer levels on top */
+static void draw_keyframes(SDL_Renderer *ren, view_t v, const job_t *j)
+{
+    double sd = s_of(v);
+    int uploads = 2; /* per frame, to keep frames short */
+    SDL_LockMutex(mtx);
+    int i0 = 0;
+    for (int i = 0; i < nnodes; i++)
+        if (nodes[i]->s <= sd + 1e-9 && nodes[i]->complete && node_params_match(nodes[i], j)) i0 = i;
+    for (int i = i0; i < nnodes && nodes[i]->s <= sd + 2; i++) {
+        node_t *n = nodes[i];
+        if (!n->complete || !node_params_match(n, j)) continue;
+        SDL_FRect r = place(n->v, v);
+        if (r.x > W || r.y > H || r.x + r.w < 0 || r.y + r.h < 0 || r.w < 2) continue;
+        int t = -1, lru = 0;
+        for (int k = 0; k < NTC; k++) {
+            if (tcache[k].id == n->id) { t = k; break; }
+            if (tcache[k].lru < tcache[lru].lru) lru = k;
+        }
+        if (t < 0) {
+            if (!uploads--) continue;
+            t = lru;
+            SDL_UpdateTexture(tcache[t].t, NULL, n->img, W * 3);
+            tcache[t].id = n->id;
+        }
+        tcache[t].lru = ++tc_clock;
+        SDL_RenderTexture(ren, tcache[t].t, NULL, &r);
+    }
+    SDL_UnlockMutex(mtx);
 }
 
 static void save_png(const char *name, const uint32_t *p, int w, int h)
@@ -349,9 +634,11 @@ static void print_cmd(const job_t *j)
     double ds = j->v.d / ss, c = (ss - 1) / 2.0;
     double x1 = j->v.xl - c * ds;
     double y1 = j->v.yt - ((double)H * ss - 1 - c) * ds;
-    printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s -o out.png\n",
+    char sh[64] = "";
+    if (j->shade && j->prec != PREC_FLOAT) snprintf(sh, sizeof sh, " --shade %s --de-px %g", shadename[j->shade], j->de_px);
+    printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s%s -o out.png\n",
            x1, y1, j->v.d * W, W, H, ss, j->maxit,
-           j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "");
+           j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh);
     fflush(stdout);
 }
 
@@ -364,6 +651,10 @@ static void usage(void)
         "  --iter N            max iterations (default 1000, < 65535)\n"
         "  --zoom PCT          zoom step per wheel notch in percent (default 20)\n"
         "  --double | --float | --x87   iteration precision (default --double)\n"
+        "  --shade M           dark|light|off: fade pixels closer to the set than\n"
+        "                      --de-px pixels to black/white (default light;\n"
+        "                      not with --float)\n"
+        "  --de-px F           distance threshold in pixels (default 1)\n"
         "  --hue0 H --hstep S --bright B --dark D   palette (default 1000 70 255 255)\n"
         "  --window WxH        windowed instead of full screen\n");
     exit(1);
@@ -371,8 +662,8 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    double cx = -0.5, cy = 0, width = 0, zoom_pct = 20;
-    int maxit = 1000, prec = PREC_DOUBLE, win_w = 0, win_h = 0;
+    double cx = -0.5, cy = 0, width = 0, zoom_pct = 20, de_px = 1.0;
+    int maxit = 1000, prec = PREC_DOUBLE, win_w = 0, win_h = 0, shade = SHADE_LIGHT;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
@@ -384,6 +675,12 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--double")) prec = PREC_DOUBLE;
         else if (!strcmp(a, "--float")) prec = PREC_FLOAT;
         else if (!strcmp(a, "--x87")) prec = PREC_X87;
+        else if (!strcmp(a, "--shade")) {
+            const char *p = ARG;
+            shade = !strcmp(p, "off") ? SHADE_OFF : !strcmp(p, "dark") ? SHADE_DARK
+                  : !strcmp(p, "light") ? SHADE_LIGHT : (usage(), 0);
+        }
+        else if (!strcmp(a, "--de-px")) de_px = atof(ARG);
         else if (!strcmp(a, "--hue0")) hue0 = atoi(ARG);
         else if (!strcmp(a, "--hstep")) hstep = atoi(ARG);
         else if (!strcmp(a, "--bright")) bright = atoi(ARG);
@@ -391,7 +688,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--window")) { if (sscanf(ARG, "%dx%d", &win_w, &win_h) != 2) usage(); }
         else usage();
     }
-    if (maxit < 1 || maxit >= (int)INSIDE || zoom_pct <= 0 || zoom_pct >= 100) usage();
+    if (maxit < 1 || maxit >= (int)INSIDE || zoom_pct <= 0 || zoom_pct >= 100 || de_px <= 0) usage();
 
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
     SDL_Window *win;
@@ -408,6 +705,7 @@ int main(int argc, char **argv)
     if (!ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
     SDL_SetRenderVSync(ren, 1);
 
+    if (getenv("MANDEL_SLOW_US")) slow_us = atol(getenv("MANDEL_SLOW_US"));
     mtx = SDL_CreateMutex();
     cond = SDL_CreateCondition();
     SDL_SyncWindow(win);
@@ -423,9 +721,13 @@ int main(int argc, char **argv)
         double d = width > 0 ? width / W : fmax(3.5 / W, 3.0 / H);
         home.d = d; home.xl = cx - d * W / 2; home.yt = cy + d * H / 2;
     }
-    job_t job = { home, maxit, prec, H / 2 };
+    job_t job = { home, maxit, prec, H / 2, shade, de_px, 0 };
     view_t disp = home;  /* display view, animates toward job.v */
-    submit(&job);
+    dref = home.d;
+    path_reset(home);
+    double s_tgt = s_of(home);       /* position of the target on the path */
+    int fg_gen = submit(&job);       /* generation of the latest screen render */
+    int copied_gen = -1;             /* finished screen render already offered to the path */
 
     double last_time = 0;
     int dragging = 0, running = 1, title_dirty = 1;
@@ -435,7 +737,7 @@ int main(int argc, char **argv)
 
     while (running) {
         SDL_Event e;
-        int changed = 0, animating = !views_close(disp, job.v);
+        int changed = 0, params = 0, panned = 0, animating = !views_close(disp, job.v);
         if (SDL_WaitEventTimeout(&e, animating ? 1 : 15)) do {
             switch (e.type) {
             case SDL_EVENT_QUIT: running = 0; break;
@@ -447,11 +749,14 @@ int main(int argc, char **argv)
                     /* keep center and scale; re-fit the home view */
                     double xc = job.v.xl + job.v.d * W / 2, yc = job.v.yt - job.v.d * H / 2;
                     double hx = home.xl + home.d * W / 2, hy = home.yt - home.d * H / 2;
+                    stop_thread();
+                    path_remove_from(0);   /* keyframe images have the old size */
                     set_size(ren, nw, nh);
                     job.v.xl = xc - job.v.d * W / 2; job.v.yt = yc + job.v.d * H / 2;
                     disp = job.v;
                     if (width <= 0) home.d = fmax(3.5 / W, 3.0 / H);
                     home.xl = hx - home.d * W / 2; home.yt = hy + home.d * H / 2;
+                    path_reset(job.v); s_tgt = s_of(job.v);
                     changed = 1;
                 }
                 break;
@@ -459,17 +764,20 @@ int main(int argc, char **argv)
                 switch (e.key.key) {
                 case SDLK_ESCAPE: case SDLK_Q: running = 0; break;
                 case SDLK_PLUS: case SDLK_EQUALS: case SDLK_KP_PLUS:
-                    if (job.maxit * 2 < (int)INSIDE) { job.maxit *= 2; changed = 1; } break;
+                    if (job.maxit * 2 < (int)INSIDE) { job.maxit *= 2; changed = params = 1; } break;
                 case SDLK_MINUS: case SDLK_KP_MINUS:
-                    if (job.maxit > 1) { job.maxit /= 2; changed = 1; } break;
-                case SDLK_1: job.prec = PREC_DOUBLE; changed = 1; break;
-                case SDLK_2: job.prec = PREC_FLOAT; changed = 1; break;
-                case SDLK_3: job.prec = PREC_X87; changed = 1; break;
-                case SDLK_R: job.v = home; changed = 1; break;
+                    if (job.maxit > 1) { job.maxit /= 2; changed = params = 1; } break;
+                case SDLK_1: job.prec = PREC_DOUBLE; changed = params = 1; break;
+                case SDLK_2: job.prec = PREC_FLOAT; changed = params = 1; break;
+                case SDLK_3: job.prec = PREC_X87; changed = params = 1; break;
+                case SDLK_R: job.v = home; path_reset(home); s_tgt = s_of(home); changed = 1; break;
+                case SDLK_C: job.shade = (job.shade + 1) % 3; changed = params = 1; break;
+                case SDLK_LEFTBRACKET: job.de_px /= 1.5; changed = params = 1; break;
+                case SDLK_RIGHTBRACKET: job.de_px *= 1.5; changed = params = 1; break;
                 case SDLK_P: print_cmd(&job); break;
                 case SDLK_S: {
                     SDL_LockMutex(mtx);
-                    int complete = pub_gen == atomic_load(&cur_gen) && pub_time > 0;
+                    int complete = pub_gen == fg_gen && pub_time > 0;
                     view_t pv = pub_view;
                     SDL_UnlockMutex(mtx);
                     if (!complete) { printf("still rendering - try again when done\n"); fflush(stdout); break; }
@@ -490,14 +798,39 @@ int main(int argc, char **argv)
                 if (wy == 0) break;
                 double mx = e.wheel.mouse_x * pxscale, my = e.wheel.mouse_y * pxscale;
                 mouse_y = (float)my;
-                double nd = job.v.d * pow(1.0 - zoom_pct / 100.0, wy); /* wheel up = zoom in */
-                /* don't zoom past the precision of the arithmetic (x87 too: c is a double) */
-                double mag = fmax(fabs(job.v.xl), fabs(job.v.yt)) + 1e-300;
-                double lim = mag * (job.prec == PREC_FLOAT ? 1.2e-7 : 2.2e-16);
-                if (nd < lim) nd = lim;
-                /* the point under the pointer *as currently displayed* stays put */
-                double x = disp.xl + mx * disp.d, y = disp.yt - my * disp.d;
-                job.v.d = nd; job.v.xl = x - mx * nd; job.v.yt = y + my * nd;
+                double step = wy * log2(1.0 / (1.0 - zoom_pct / 100.0)); /* in levels; > 0: in */
+                if (step < 0) {
+                    if (s_tgt + step >= nodes[0]->s - 1e-12) {
+                        /* walk back along the zoom history: no pointer, no new pixels */
+                        s_tgt = fmax(s_tgt + step, nodes[0]->s);
+                        job.v = path_view(s_tgt);
+                    } else {
+                        /* beyond the start of the history: zoom out at the pointer
+                           (the new view contains the start) and extend the path */
+                        view_t b = nodes[0]->v;
+                        double f = exp2(nodes[0]->s - (s_tgt + step));
+                        double x = b.xl + mx * b.d, y = b.yt - my * b.d;
+                        view_t nv = { x - mx * b.d * f, y + my * b.d * f, b.d * f };
+                        path_extend_back(nv);
+                        s_tgt = nodes[0]->s;
+                        job.v = nv;
+                    }
+                } else {
+                    view_t tv = path_view(s_tgt);
+                    double nd = tv.d * exp2(-step);
+                    /* don't zoom past the precision of the arithmetic (x87 too: c is a double) */
+                    double mag = fmax(fabs(tv.xl), fabs(tv.yt)) + 1e-300;
+                    double lim = mag * (job.prec == PREC_FLOAT ? 1.2e-7 : 2.2e-16);
+                    if (nd < lim) nd = lim;
+                    if (nd >= tv.d * (1 - 1e-9)) break;
+                    /* the point under the pointer *as currently displayed* stays put,
+                       but the new view must lie inside the current one (nested path) */
+                    double x = disp.xl + mx * disp.d, y = disp.yt - my * disp.d;
+                    view_t nv = clamp_inside((view_t){ x - mx * nd, y + my * nd, nd }, tv);
+                    path_extend_fwd(tv, s_tgt, nv);
+                    s_tgt = s_of(nv);
+                    job.v = nv;
+                }
                 changed = 1;
                 break;
             }
@@ -514,15 +847,18 @@ int main(int argc, char **argv)
                     double dx = e.motion.xrel * pxscale, dy = e.motion.yrel * pxscale;
                     job.v.xl -= dx * disp.d; job.v.yt += dy * disp.d;
                     disp.xl -= dx * disp.d; disp.yt += dy * disp.d;
-                    changed = 1;
+                    changed = panned = 1;
                 }
                 break;
             }
         } while (running && SDL_PollEvent(&e));
         if (!running) break;
+        if (panned) { path_reset(job.v); s_tgt = s_of(job.v); } /* a pan starts a new path */
+        if (params) path_invalidate_images();
         if (changed) {
             job.focus_row = (int)mouse_y;
-            submit(&job);
+            job.bg_node = 0;
+            fg_gen = submit(&job);
             title_dirty = 1;
         }
 
@@ -539,7 +875,7 @@ int main(int argc, char **argv)
         if (pub_gen >= 0 && pub_gen != cur_gen_tex) {
             bake(ren); /* keep what the cancelled/finished render produced */
             cur_gen_tex = pub_gen; cur_view = pub_view;
-            cur_maxit = pub_maxit; cur_prec = pub_prec;
+            cur_maxit = pub_maxit; cur_prec = pub_prec; cur_shade = pub_shade; cur_de_px = pub_de_px;
             memset(cur_up, 0, sizeof cur_up);
             cur_nup = 0; cur_baked = 0;
         }
@@ -554,30 +890,84 @@ int main(int argc, char **argv)
             }
             if (pub_time > 0 && pub_time != last_time) { last_time = pub_time; title_dirty = 1; }
         }
+        /* a finished screen render whose view is a keyframe completes that keyframe */
+        if (pub_gen == fg_gen && pub_time > 0 && copied_gen != pub_gen) {
+            copied_gen = pub_gen;
+            for (int i = 0; i < nnodes; i++) {
+                node_t *n = nodes[i];
+                if (!n->need || (n->complete && node_params_match(n, &job))) continue;
+                if (memcmp(&n->v, &pub_view, sizeof(view_t)) != 0) continue;
+                if (!n->img) { n->img = malloc((size_t)W * H * 3); if (!n->img) break; hist_bytes += (size_t)W * H * 3; }
+                if (!n->done) n->done = calloc(NB, 1);
+                for (long p = 0; p < (long)W * H; p++) {
+                    uint32_t c = pix[p];
+                    n->img[3 * p] = c >> 16; n->img[3 * p + 1] = c >> 8; n->img[3 * p + 2] = c;
+                }
+                memset(n->done, 1, NB); n->ndone = NB; n->complete = 1;
+                n->maxit = job.maxit; n->prec = job.prec; n->shade = job.shade; n->de_px = job.de_px;
+            }
+        }
+        /* render thread idle: fill the next missing keyframe in the background */
+        node_t *bgn = (thread_idle && taken_gen == req_gen) ? next_keyframe(s_tgt, &job) : NULL;
+        if (bgn) {
+            if (!bgn->img) {
+                bgn->img = malloc((size_t)W * H * 3);
+                if (bgn->img) hist_bytes += (size_t)W * H * 3;
+            }
+            if (!bgn->done) bgn->done = calloc(NB, 1);
+            if (!bgn->img || !bgn->done) { bgn->need = 0; bgn = NULL; }
+            else if (!node_params_match(bgn, &job)) {
+                memset(bgn->done, 0, NB); bgn->ndone = 0; bgn->complete = 0;
+                bgn->maxit = job.maxit; bgn->prec = job.prec; bgn->shade = job.shade; bgn->de_px = job.de_px;
+            }
+        }
         SDL_UnlockMutex(mtx);
+        if (bgn) {
+            job_t bj = job;
+            bj.v = bgn->v; bj.bg_node = bgn->id; bj.focus_row = 0;
+            submit(&bj);
+            title_dirty = 1;
+        }
         if (cur_nup == NB && !cur_baked) bake(ren); /* complete: becomes a layer */
 
         /* draw: layers scaled into the display view, bands in progress on top */
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
-        draw_layers(ren, disp, job.maxit, job.prec);
-        if (!cur_baked) draw_bands(ren, disp);
+        /* back to front: stale layers, layers that would be magnified > 2x,
+           keyframes (the zoom history), sharp layers, the render in progress */
+        int cur_stretched = cur_view.d > 2.0001 * disp.d;
+        draw_layers(ren, disp, &job, LS_STALE);
+        draw_layers(ren, disp, &job, LS_STRETCHED);
+        if (!cur_baked && cur_stretched) draw_bands(ren, disp);
+        draw_keyframes(ren, disp, &job);
+        draw_layers(ren, disp, &job, LS_SHARP);
+        if (!cur_baked && !cur_stretched) draw_bands(ren, disp);
         SDL_RenderPresent(ren);
 
         if (title_dirty) {
-            char t[256];
-            int busy = !(cur_gen_tex == atomic_load(&cur_gen) && cur_baked);
-            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s  %s",
+            char t[320];
+            int busy = !(cur_gen_tex == fg_gen && cur_baked);
+            int nk = 0, nk_done = 0;
+            SDL_LockMutex(mtx);
+            for (int i = 0; i < nnodes; i++)
+                if (nodes[i]->need) { nk++; nk_done += nodes[i]->complete && node_params_match(nodes[i], &job); }
+            int bg_busy = !thread_idle || taken_gen != req_gen;
+            SDL_UnlockMutex(mtx);
+            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s  shade=%s  "
+                     "history %d/%d levels %.0f MB  %s",
                      job.v.xl + job.v.d * W / 2, job.v.yt - job.v.d * H / 2, job.v.d * W,
                      home.d / job.v.d, job.maxit, precname[job.prec],
-                     busy ? "rendering..." : "");
+                     job.prec == PREC_FLOAT ? "n/a" : shadename[job.shade],
+                     nk_done, nk, hist_bytes / 1048576.0, busy ? "rendering..." : "");
             if (!busy) snprintf(t + strlen(t), sizeof t - strlen(t), "%.2fs", last_time);
             SDL_SetWindowTitle(win, t);
-            title_dirty = busy; /* keep refreshing until done */
+            title_dirty = busy || bg_busy || nk_done < nk; /* keep refreshing until done */
         }
     }
 
     stop_thread();
+    path_remove_from(0);
+    for (int i = 0; i < NTC; i++) SDL_DestroyTexture(tcache[i].t);
     SDL_DestroyTexture(cur);
     for (int i = 0; i < NL; i++) SDL_DestroyTexture(layers[i].t);
     SDL_DestroyRenderer(ren);

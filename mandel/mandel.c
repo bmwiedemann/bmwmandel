@@ -128,6 +128,10 @@ static void usage(void)
         "                      2007 i686 build -- presets enable it)\n"
         "  --double            AVX-512 IEEE double iteration (fast; default)\n"
         "  --float             32-bit float iteration (16 lanes, faster, less exact)\n"
+        "  --shade M           off|dark|light: fade samples closer to the set than\n"
+        "                      --de-px output pixels to black/white, using a distance\n"
+        "                      estimate (default off; not with --float)\n"
+        "  --de-px F           distance threshold in output pixels (default 1)\n"
         "  --no-cardioid       don't skip main cardioid / period-2 bulb\n"
         "  -o FILE             .png or .ppm output\n");
     exit(1);
@@ -138,7 +142,8 @@ int main(int argc, char **argv)
     double x1 = -2, y1 = -1.5, span = 3;
     long W = 1000, H = 1000, cw = -1, ch = -1, cx0 = 0, cy0 = 0;
     int ss = 1, f = F_LANCZOS, maxit = 1000, hue0 = 1000, hstep = 70, bright = 255, dark = 255;
-    int flip = 0, fl32 = 0, x87 = 0, im = 1;
+    int flip = 0, fl32 = 0, x87 = 0, im = 1, shade = 0;
+    double de_px = 1.0;
     const char *outname = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -174,6 +179,11 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--dark")) dark = atoi(ARG);
         else if (!strcmp(a, "--flip")) flip = 1;
         else if (!strcmp(a, "--float")) { fl32 = 1; x87 = 0; }
+        else if (!strcmp(a, "--shade")) {
+            const char *p = ARG;
+            shade = !strcmp(p, "off") ? 0 : !strcmp(p, "dark") ? 1 : !strcmp(p, "light") ? 2 : (usage(), 0);
+        }
+        else if (!strcmp(a, "--de-px")) de_px = atof(ARG);
         else if (!strcmp(a, "--x87")) { x87 = 1; fl32 = 0; }
         else if (!strcmp(a, "--double")) x87 = fl32 = 0;
         else if (!strcmp(a, "--no-cardioid")) use_cardioid = 0;
@@ -184,7 +194,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-o")) outname = ARG;
         else usage();
     }
-    if (!outname || ss < 1 || maxit < 1 || maxit >= (int)INSIDE) usage();
+    if (!outname || ss < 1 || maxit < 1 || maxit >= (int)INSIDE || de_px <= 0) usage();
+    if (shade && fl32) { fprintf(stderr, "--shade needs --double or --x87\n"); return 1; }
     if (cw < 0) { cw = W; ch = H; cx0 = cy0 = 0; }
     if (cx0 < 0 || cy0 < 0 || cx0 + cw > W || cy0 + ch > H) { fprintf(stderr, "crop outside canvas\n"); return 1; }
 
@@ -203,6 +214,10 @@ int main(int argc, char **argv)
     if (!it) { perror("malloc"); return 1; }
 
     rowfn_t rowfn = pick_rowfn(x87 ? PREC_X87 : fl32 ? PREC_FLOAT : PREC_DOUBLE);
+    rowdefn_t rowde = shade ? pick_rowdefn(x87 ? PREC_X87 : PREC_DOUBLE) : NULL;
+    uint8_t *dew = rowde ? malloc((size_t)RW * RH) : NULL; /* distance weights */
+    const double inv_thr = 1.0 / (de_px * d * ss);         /* threshold in output pixels */
+    if (rowde && !dew) { perror("malloc"); return 1; }
 
     double t0 = now();
     long done = 0;
@@ -211,7 +226,8 @@ int main(int argc, char **argv)
         long v = vy0 + r;
         long vv = flip ? (SH - 1 - v) : v;
         double y = y1 + (double)vv * d;
-        rowfn(x1, d, ux0, (int)RW, y, maxit, it + r * RW);
+        if (rowde) rowde(x1, d, ux0, (int)RW, y, maxit, it + r * RW, dew + r * RW, inv_thr);
+        else rowfn(x1, d, ux0, (int)RW, y, maxit, it + r * RW);
         long dn;
 #pragma omp atomic capture
         dn = ++done;
@@ -238,6 +254,18 @@ int main(int argc, char **argv)
             for (int k = 0; k < wy[j].count; k++) {
                 const itype *src = it + (wy[j].start + k - vy0) * RW;
                 float w = wy[j].w[k];
+                if (dew) { /* shade by distance estimate (inside stays black) */
+                    const uint8_t *sw = dew + (wy[j].start + k - vy0) * RW;
+                    for (long u = 0; u < RW; u++) {
+                        const float *p = pal[src[u]];
+                        float a = src[u] >= maxit ? 1.0f : sw[u] * (1.0f / 255);
+                        float add = shade == 2 && src[u] < maxit ? 255 * (1 - a) : 0;
+                        colbuf[3 * u] += w * (p[0] * a + add);
+                        colbuf[3 * u + 1] += w * (p[1] * a + add);
+                        colbuf[3 * u + 2] += w * (p[2] * a + add);
+                    }
+                    continue;
+                }
                 for (long u = 0; u < RW; u++) {
                     const float *p = pal[src[u]];
                     colbuf[3 * u] += w * p[0];
@@ -276,7 +304,7 @@ int main(int argc, char **argv)
         }
         free(colbuf);
     }
-    free(it);
+    free(it); free(dew);
 
     /* write */
     FILE *fp = fopen(outname, "wb");

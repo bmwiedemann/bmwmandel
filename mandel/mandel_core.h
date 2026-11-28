@@ -7,6 +7,7 @@
  */
 #ifndef MANDEL_CORE_H
 #define MANDEL_CORE_H
+#include <math.h>
 #include <stdint.h>
 #ifdef __AVX512F__
 #include <immintrin.h>
@@ -217,6 +218,144 @@ static inline rowfn_t pick_rowfn(int prec)
     return prec == PREC_FLOAT ? row_avx512_f : row_avx512_d;
 #else
     return prec == PREC_FLOAT ? row_scalar_f : row_scalar_d;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* distance-estimate kernels                                           */
+/*
+ * Same iteration (bit-identical escape counts), plus the derivative
+ * dz/dc (dz' = 2 z dz + 1).  At escape the distance to the set is estimated
+ * as  DE = |z| ln|z| / |dz|  and turned into a weight
+ *     w = clamp(DE / (thr_px * pixel size), 0, 1) * 255
+ * w = 255: the colour bands are resolved at this pixel size;  w -> 0: the
+ * point is closer to the set than a pixel, where escape counts (and hence
+ * hues) are effectively random from pixel to pixel.  Colouring with
+ * palette * w (or blending toward white) turns that noise into stable
+ * filaments.  Escaping at |z| > 2 makes DE crude (about +-25 %), which is fine
+ * for this purpose and keeps the original bands.
+ */
+typedef void (*rowdefn_t)(double x1, double d, long u0, int n, double y, int maxit,
+                          itype *out, uint8_t *w, double inv_thr);
+
+static inline uint8_t de_weight(double t) /* t = DE / threshold; NaN -> 0 */
+{
+    if (!(t > 0)) return 0;
+    if (t >= 1) return 255;
+    return (uint8_t)(t * 255 + 0.5);
+}
+
+#define DEFINE_ROW_DE_SCALAR(NAME, T)                                                     \
+static void NAME(double x1, double d, long u0, int n, double y, int maxit,                \
+                 itype *out, uint8_t *w, double inv_thr)                                  \
+{                                                                                         \
+    for (int i = 0; i < n; i++) {                                                         \
+        double cxd = x1 + (double)(u0 + i) * d;                                           \
+        out[i] = INSIDE; w[i] = 0;                                                        \
+        if (use_cardioid && in_main_bulbs(cxd, y)) continue;                              \
+        T cx = cxd, cy = y, zx = cx, zy = cy, dx = 1, dy = 0;                             \
+        for (int k = 0; k < maxit; k++) {                                                 \
+            T sx = zx * zx, sy = zy * zy;                                                 \
+            if (sx + sy > 4) {                                                            \
+                long double r2 = sx + sy, d2 = (long double)dx * dx + (long double)dy * dy; \
+                out[i] = (itype)k;                                                        \
+                w[i] = de_weight((double)(0.5L * logl(r2) * sqrtl(r2 / d2)) * inv_thr);  \
+                break;                                                                    \
+            }                                                                             \
+            T ndx = 2 * (zx * dx - zy * dy) + 1, ndy = 2 * (zx * dy + zy * dx);           \
+            dx = ndx; dy = ndy;                                                           \
+            zy = 2 * zx * zy + cy;                                                        \
+            zx = sx - sy + cx;                                                            \
+        }                                                                                 \
+    }                                                                                     \
+}
+DEFINE_ROW_DE_SCALAR(row_de_scalar_d, double)
+DEFINE_ROW_DE_SCALAR(row_de_scalar_ld, long double)
+
+#ifdef __AVX512F__
+static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int maxit,
+                            itype *out, uint8_t *w, double inv_thr)
+{
+    const __m512d four = _mm512_set1_pd(4.0), vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
+    const __m512d cy = _mm512_set1_pd(y), lane = _mm512_set_pd(7, 6, 5, 4, 3, 2, 1, 0);
+    const __m512d q4 = _mm512_set1_pd(0.25), y2q = _mm512_set1_pd(0.25 * y * y);
+    const __m512d one = _mm512_set1_pd(1.0), two = _mm512_set1_pd(2.0);
+    const __m512d c16 = _mm512_set1_pd(0.0625), y2 = _mm512_set1_pd(y * y);
+    int i = 0;
+    for (; i + 8 * UD <= n; i += 8 * UD) {
+        __m512d cx[UD], zx[UD], zy[UD], dx[UD], dy[UD], r2[UD], d2[UD];
+        __m256i res[UD];
+        __mmask8 act[UD];
+        for (int j = 0; j < UD; j++) {
+            __m512d idx = _mm512_add_pd(_mm512_set1_pd((double)(u0 + i + 8 * j)), lane);
+            cx[j] = _mm512_add_pd(vx1, _mm512_mul_pd(idx, vd));
+            zx[j] = cx[j];
+            zy[j] = cy;
+            dx[j] = one;
+            dy[j] = _mm512_setzero_pd();
+            r2[j] = d2[j] = one;
+            res[j] = _mm256_set1_epi32(INSIDE);
+            act[j] = 0xFF;
+            if (use_cardioid) {
+                __m512d xq = _mm512_sub_pd(cx[j], q4);
+                __m512d q = _mm512_add_pd(_mm512_mul_pd(xq, xq), y2);
+                __mmask8 card = _mm512_cmp_pd_mask(_mm512_mul_pd(q, _mm512_add_pd(q, xq)), y2q, _CMP_LE_OQ);
+                __m512d xp = _mm512_add_pd(cx[j], one);
+                __mmask8 bulb = _mm512_cmp_pd_mask(_mm512_add_pd(_mm512_mul_pd(xp, xp), y2), c16, _CMP_LE_OQ);
+                act[j] = (__mmask8)~(card | bulb);
+            }
+        }
+        for (int k = 0; k < maxit; k++) {
+            int any = 0;
+            for (int j = 0; j < UD; j++) {
+                __m512d sx = _mm512_mul_pd(zx[j], zx[j]);
+                __m512d sy = _mm512_mul_pd(zy[j], zy[j]);
+                __m512d s = _mm512_add_pd(sx, sy);
+                __mmask8 esc = _mm512_mask_cmp_pd_mask(act[j], s, four, _CMP_GT_OQ);
+                if (esc) {
+                    res[j] = _mm256_mask_mov_epi32(res[j], esc, _mm256_set1_epi32(k));
+                    r2[j] = _mm512_mask_mov_pd(r2[j], esc, s);
+                    d2[j] = _mm512_mask_mov_pd(d2[j], esc,
+                            _mm512_fmadd_pd(dx[j], dx[j], _mm512_mul_pd(dy[j], dy[j])));
+                    act[j] &= (__mmask8)~esc;
+                }
+                /* derivative (not bit-critical, FMA is fine): dz = 2 z dz + 1 */
+                __m512d t = _mm512_fmsub_pd(zx[j], dx[j], _mm512_mul_pd(zy[j], dy[j]));
+                __m512d u = _mm512_fmadd_pd(zx[j], dy[j], _mm512_mul_pd(zy[j], dx[j]));
+                dx[j] = _mm512_mask_mov_pd(dx[j], act[j], _mm512_fmadd_pd(two, t, one));
+                dy[j] = _mm512_mask_mov_pd(dy[j], act[j], _mm512_mul_pd(two, u));
+                /* z exactly as in row_avx512_d */
+                zy[j] = _mm512_mask_add_pd(zy[j], act[j], _mm512_mul_pd(_mm512_add_pd(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = _mm512_mask_add_pd(zx[j], act[j], _mm512_sub_pd(sx, sy), cx[j]);
+                any |= act[j];
+            }
+            if (!any) break;
+        }
+        for (int j = 0; j < UD; j++) {
+            _mm_storeu_si128((__m128i *)(out + i + 8 * j), _mm256_cvtepi32_epi16(res[j]));
+            double rr[8], dd[8];
+            _mm512_storeu_pd(rr, r2[j]);
+            _mm512_storeu_pd(dd, d2[j]);
+            for (int l = 0; l < 8; l++) {
+                int o = i + 8 * j + l;
+                w[o] = out[o] == INSIDE ? 0 : de_weight(0.5 * log(rr[l]) * sqrt(rr[l] / dd[l]) * inv_thr);
+            }
+        }
+    }
+    if (i < n) row_de_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i, w + i, inv_thr);
+}
+#endif
+
+/* distance-estimate kernel for a precision, or NULL (float: the derivative
+   would overflow single precision after ~128 iterations) */
+static inline rowdefn_t pick_rowdefn(int prec)
+{
+    if (prec == PREC_X87) return row_de_scalar_ld;
+    if (prec == PREC_FLOAT) return NULL;
+#ifdef __AVX512F__
+    return row_de_avx512_d;
+#else
+    return row_de_scalar_d;
 #endif
 }
 
