@@ -102,7 +102,6 @@ static view_t pub_view;
 static int pub_maxit, pub_prec, pub_shade;
 static double pub_de_px;
 static unsigned char pub_done[MAXBANDS];
-static int pub_serial;            /* bumped whenever pix changes */
 static double pub_time;           /* seconds for the finished render */
 
 /* path nodes (zoom history).  The list and the image fields are modified
@@ -130,9 +129,18 @@ static node_t *find_node(int id) /* mtx held */
     return NULL;
 }
 
+/* do two parameter sets give the same image?  Shading does not apply in float
+   mode, and the threshold only matters while shading is on. */
+static int same_look(int maxit1, int prec1, int shade1, double de1,
+                     int maxit2, int prec2, int shade2, double de2)
+{
+    int s1 = prec1 == PREC_FLOAT ? 0 : shade1, s2 = prec2 == PREC_FLOAT ? 0 : shade2;
+    return maxit1 == maxit2 && prec1 == prec2 && s1 == s2 && (!s1 || de1 == de2);
+}
+
 static int node_params_match(const node_t *n, const job_t *j)
 {
-    return n->maxit == j->maxit && n->prec == j->prec && n->shade == j->shade && n->de_px == j->de_px;
+    return same_look(n->maxit, n->prec, n->shade, n->de_px, j->maxit, j->prec, j->shade, j->de_px);
 }
 
 static uint32_t *palette;         /* ARGB per iteration count; only the render thread */
@@ -171,7 +179,6 @@ static int render_thread(void *arg)
             pub_gen = gen; pub_view = job.v; pub_time = 0;
             pub_maxit = job.maxit; pub_prec = job.prec; pub_shade = job.shade; pub_de_px = job.de_px;
             memset(pub_done, 0, sizeof pub_done);
-            pub_serial++;
         }
         SDL_UnlockMutex(mtx);
 
@@ -239,7 +246,6 @@ static int render_thread(void *arg)
             pub_done[b] = 1;
             if (done == NB)
                 pub_time = (double)(SDL_GetPerformanceCounter() - t0) / SDL_GetPerformanceFrequency();
-            pub_serial++;
             SDL_UnlockMutex(mtx);
         }
     }
@@ -264,7 +270,10 @@ static SDL_Thread *th;
    so that zooming in fast (display lagging behind the finished target) still
    has the wider old image for the screen border. */
 #define NL 6
-typedef struct { SDL_Texture *t; view_t v; int maxit, prec, shade, valid; unsigned age; double de_px; } layer_t;
+typedef struct {
+    SDL_Texture *t; view_t v; int maxit, prec, shade, valid; unsigned age; double de_px;
+    int full;            /* every band present (else transparent gaps) */
+} layer_t;
 static layer_t layers[NL];
 static unsigned layer_age;
 static SDL_Texture *cur;
@@ -330,7 +339,7 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
     }
     free(pix);
     pix = calloc((size_t)W * H, sizeof(uint32_t));
-    pub_gen = -1; pub_serial++;
+    pub_gen = -1;
     cur_gen_tex = -1; cur_nup = 0; cur_baked = 1;
     memset(cur_up, 0, sizeof cur_up);
     th = SDL_CreateThread(render_thread, "render", NULL);
@@ -377,8 +386,8 @@ static void draw_layers(SDL_Renderer *ren, view_t v, const job_t *j, int sel)
     int idx[NL], n = 0;
     for (int i = 0; i < NL; i++) {
         if (!layers[i].valid) continue;
-        int match = layers[i].maxit == j->maxit && layers[i].prec == j->prec && layers[i].shade == j->shade
-                    && (!j->shade || layers[i].de_px == j->de_px);
+        int match = same_look(layers[i].maxit, layers[i].prec, layers[i].shade, layers[i].de_px,
+                              j->maxit, j->prec, j->shade, j->de_px);
         int stretched = layers[i].v.d > 2.0001 * v.d;
         if (sel == LS_STALE ? !match : !match ? 0 : sel == LS_MATCHING ? 1 : sel == LS_STRETCHED ? stretched : !stretched)
             idx[n++] = i;
@@ -393,28 +402,26 @@ static void draw_layers(SDL_Renderer *ren, view_t v, const job_t *j, int sel)
     }
 }
 
-/* turn the uploaded bands of cur (plus, where bands are missing, what the
-   other layers show) into a new layer for cur_view, replacing the oldest */
+/* turn the uploaded bands of cur into a new layer for cur_view; missing bands
+   stay transparent, so the layer only ever holds pixels rendered for exactly
+   its view and parameters.  The slot reused is a free one, else the oldest
+   partial layer (renders cancelled while zooming fast), else the oldest one:
+   complete layers survive a burst of cancelled renders. */
 static void bake(SDL_Renderer *ren)
 {
     if (cur_nup == 0 || cur_baked) return;
-    int slot = 0;
-    for (int i = 0; i < NL; i++) {
-        if (!layers[i].valid) { slot = i; break; }
-        if (layers[i].age < layers[slot].age) slot = i;
-    }
-    layers[slot].valid = 0;
+    int slot = -1;
+    for (int i = 0; i < NL && slot < 0; i++) if (!layers[i].valid) slot = i;
+    for (int pass = 0; pass < 2 && slot < 0; pass++)
+        for (int i = 0; i < NL; i++)
+            if ((pass || !layers[i].full) && (slot < 0 || layers[i].age < layers[slot].age)) slot = i;
     SDL_SetRenderTarget(ren, layers[slot].t);
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 0); /* transparent, never black */
     SDL_RenderClear(ren);
-    if (cur_nup < NB) {
-        job_t cj = { .maxit = cur_maxit, .prec = cur_prec, .shade = cur_shade, .de_px = cur_de_px };
-        draw_layers(ren, cur_view, &cj, LS_STALE);
-        draw_layers(ren, cur_view, &cj, LS_MATCHING);
-    }
     draw_bands(ren, cur_view);
     SDL_SetRenderTarget(ren, NULL);
-    layers[slot] = (layer_t){ layers[slot].t, cur_view, cur_maxit, cur_prec, cur_shade, 1, ++layer_age, cur_de_px };
+    layers[slot] = (layer_t){ layers[slot].t, cur_view, cur_maxit, cur_prec, cur_shade, 1, ++layer_age, cur_de_px,
+                              cur_nup == NB };
     cur_baked = 1;
 }
 
@@ -532,17 +539,10 @@ static void path_extend_back(view_t vn)
     path_insert(node_new(sn, vn, 1));
 }
 
-/* parameters changed: all keyframe images must be re-rendered */
-static void path_invalidate_images(void)
+/* a keyframe image is about to be replaced: drop its GPU copy */
+static void tc_forget(int id)
 {
-    SDL_LockMutex(mtx);
-    for (int i = 0; i < nnodes; i++) {
-        node_t *n = nodes[i];
-        n->complete = 0; n->ndone = 0;
-        if (n->done) memset(n->done, 0, NB);
-    }
-    for (int i = 0; i < NTC; i++) tcache[i].id = 0;
-    SDL_UnlockMutex(mtx);
+    for (int i = 0; i < NTC; i++) if (tcache[i].id == id) tcache[i].id = 0;
 }
 
 /* restrict v to lie inside outer (keeps the path nested) */
@@ -740,7 +740,7 @@ int main(int argc, char **argv)
 
     while (running) {
         SDL_Event e;
-        int changed = 0, params = 0, panned = 0, animating = !views_close(disp, job.v);
+        int changed = 0, panned = 0, animating = !views_close(disp, job.v);
         if (SDL_WaitEventTimeout(&e, animating ? 1 : 15)) do {
             switch (e.type) {
             case SDL_EVENT_QUIT: running = 0; break;
@@ -768,16 +768,16 @@ int main(int argc, char **argv)
                 switch (e.key.key) {
                 case SDLK_ESCAPE: case SDLK_Q: running = 0; break;
                 case SDLK_PLUS: case SDLK_EQUALS: case SDLK_KP_PLUS:
-                    if (job.maxit * 2 < (int)INSIDE) { job.maxit *= 2; changed = params = 1; } break;
+                    if (job.maxit * 2 < (int)INSIDE) { job.maxit *= 2; changed = 1; } break;
                 case SDLK_MINUS: case SDLK_KP_MINUS:
-                    if (job.maxit > 1) { job.maxit /= 2; changed = params = 1; } break;
-                case SDLK_1: job.prec = PREC_DOUBLE; changed = params = 1; break;
-                case SDLK_2: job.prec = PREC_FLOAT; changed = params = 1; break;
-                case SDLK_3: job.prec = PREC_X87; changed = params = 1; break;
+                    if (job.maxit > 1) { job.maxit /= 2; changed = 1; } break;
+                case SDLK_1: job.prec = PREC_DOUBLE; changed = 1; break;
+                case SDLK_2: job.prec = PREC_FLOAT; changed = 1; break;
+                case SDLK_3: job.prec = PREC_X87; changed = 1; break;
                 case SDLK_R: job.v = home; path_reset(home); s_tgt = s_of(home); changed = 1; break;
-                case SDLK_C: job.shade = (job.shade + 1) % 3; changed = params = 1; break;
-                case SDLK_LEFTBRACKET: job.de_px /= 1.5; changed = params = 1; break;
-                case SDLK_RIGHTBRACKET: job.de_px *= 1.5; changed = params = 1; break;
+                case SDLK_C: job.shade = (job.shade + 1) % 3; changed = 1; break;
+                case SDLK_LEFTBRACKET: job.de_px /= 1.5; changed = 1; break;
+                case SDLK_RIGHTBRACKET: job.de_px *= 1.5; changed = 1; break;
                 case SDLK_P: print_cmd(&job); break;
                 case SDLK_S: {
                     SDL_LockMutex(mtx);
@@ -869,7 +869,6 @@ int main(int argc, char **argv)
         } while (running && SDL_PollEvent(&e));
         if (!running) break;
         if (panned) { path_reset(job.v); s_tgt = s_of(job.v); } /* a pan starts a new path */
-        if (params) path_invalidate_images();
         if (changed) {
             job.focus_row = (int)mouse_y;
             job.bg_node = 0;
@@ -913,13 +912,14 @@ int main(int argc, char **argv)
                 if (!n->need || (n->complete && node_params_match(n, &job))) continue;
                 if (memcmp(&n->v, &pub_view, sizeof(view_t)) != 0) continue;
                 if (!n->img) { n->img = malloc((size_t)W * H * 3); if (!n->img) break; hist_bytes += (size_t)W * H * 3; }
-                if (!n->done) n->done = calloc(NB, 1);
+                if (!n->done && !(n->done = calloc(NB, 1))) break;
+                tc_forget(n->id);
                 for (long p = 0; p < (long)W * H; p++) {
                     uint32_t c = pix[p];
                     n->img[3 * p] = c >> 16; n->img[3 * p + 1] = c >> 8; n->img[3 * p + 2] = c;
                 }
                 memset(n->done, 1, NB); n->ndone = NB; n->complete = 1;
-                n->maxit = job.maxit; n->prec = job.prec; n->shade = job.shade; n->de_px = job.de_px;
+                n->maxit = pub_maxit; n->prec = pub_prec; n->shade = pub_shade; n->de_px = pub_de_px;
             }
         }
         /* render thread idle: fill the next missing keyframe in the background */
@@ -932,6 +932,7 @@ int main(int argc, char **argv)
             if (!bgn->done) bgn->done = calloc(NB, 1);
             if (!bgn->img || !bgn->done) { bgn->need = 0; bgn = NULL; }
             else if (!node_params_match(bgn, &job)) {
+                tc_forget(bgn->id);
                 memset(bgn->done, 0, NB); bgn->ndone = 0; bgn->complete = 0;
                 bgn->maxit = job.maxit; bgn->prec = job.prec; bgn->shade = job.shade; bgn->de_px = job.de_px;
             }
