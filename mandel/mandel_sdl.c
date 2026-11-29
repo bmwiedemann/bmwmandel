@@ -150,9 +150,9 @@ static int hue0 = 1000, hstep = 70, bright = 255, dark = 255;
 static void build_palette(int maxit)
 {
     if (maxit == pal_maxit) return;
-    if (!palette) palette = malloc(sizeof(uint32_t) * (INSIDE + 1));
+    if (!palette) palette = xmalloc(sizeof(uint32_t) * (INSIDE + 1));
     for (int n = 0; n <= (int)INSIDE; n++)
-        palette[n] = 0xFF000000u | ((n >= maxit) ? 0 : ucolor(hue0 + n * hstep, dark, bright));
+        palette[n] = 0xFF000000u | ((n >= maxit) ? 0 : ucolor((long)hue0 + (long)n * hstep, dark, bright));
     pal_maxit = maxit;
 }
 
@@ -161,9 +161,9 @@ static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slo
 static int render_thread(void *arg)
 {
     (void)arg;
-    itype *it = malloc(sizeof(itype) * W * BAND);
-    uint8_t *wt = malloc((size_t)W * BAND);
-    uint32_t *band = malloc(sizeof(uint32_t) * W * BAND);
+    itype *it = xmalloc(sizeof(itype) * W * BAND);
+    uint8_t *wt = xmalloc((size_t)W * BAND);
+    uint32_t *band = xmalloc(sizeof(uint32_t) * W * BAND);
     int last = -1;
 
     for (;;) {
@@ -338,7 +338,7 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
         tcache[i].id = 0;
     }
     free(pix);
-    pix = calloc((size_t)W * H, sizeof(uint32_t));
+    pix = xcalloc((size_t)W * H, sizeof(uint32_t));
     pub_gen = -1;
     cur_gen_tex = -1; cur_nup = 0; cur_baked = 1;
     memset(cur_up, 0, sizeof cur_up);
@@ -457,7 +457,7 @@ static double s_of(view_t v) { return log2(dref / v.d); }
 
 static node_t *node_new(double sl, view_t v, int need)
 {
-    node_t *n = calloc(1, sizeof *n);
+    node_t *n = xcalloc(1, sizeof *n);
     n->id = node_next_id++; n->s = sl; n->v = v; n->need = need;
     return n;
 }
@@ -607,13 +607,14 @@ static void save_png(const char *name, const uint32_t *p, int w, int h)
     FILE *fp = fopen(name, "wb");
     if (!fp) { perror(name); return; }
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-    png_infop info = png_create_info_struct(png);
+    png_infop info = png ? png_create_info_struct(png) : NULL;
+    if (!info) { fclose(fp); fprintf(stderr, "libpng init failed\n"); return; }
     if (setjmp(png_jmpbuf(png))) { fclose(fp); fprintf(stderr, "png error\n"); return; }
     png_init_io(png, fp);
     png_set_IHDR(png, info, w, h, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
-    uint8_t *row = malloc(3 * (size_t)w);
+    uint8_t *row = xmalloc(3 * (size_t)w);
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++) {
             uint32_t c = p[(long)y * w + x];
@@ -672,11 +673,11 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
-        if (!strcmp(a, "--x")) cx = atof(ARG);
-        else if (!strcmp(a, "--y")) cy = atof(ARG);
-        else if (!strcmp(a, "--width")) width = atof(ARG);
-        else if (!strcmp(a, "--iter")) maxit = atoi(ARG);
-        else if (!strcmp(a, "--zoom")) zoom_pct = atof(ARG);
+        if (!strcmp(a, "--x")) cx = arg_double(a, ARG);
+        else if (!strcmp(a, "--y")) cy = arg_double(a, ARG);
+        else if (!strcmp(a, "--width")) width = arg_double(a, ARG);
+        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        else if (!strcmp(a, "--zoom")) zoom_pct = arg_double(a, ARG);
         else if (!strcmp(a, "--double")) prec = PREC_DOUBLE;
         else if (!strcmp(a, "--float")) prec = PREC_FLOAT;
         else if (!strcmp(a, "--x87")) prec = PREC_X87;
@@ -685,15 +686,22 @@ int main(int argc, char **argv)
             shade = !strcmp(p, "off") ? SHADE_OFF : !strcmp(p, "dark") ? SHADE_DARK
                   : !strcmp(p, "light") ? SHADE_LIGHT : (usage(), 0);
         }
-        else if (!strcmp(a, "--de-px")) de_px = atof(ARG);
-        else if (!strcmp(a, "--hue0")) hue0 = atoi(ARG);
-        else if (!strcmp(a, "--hstep")) hstep = atoi(ARG);
-        else if (!strcmp(a, "--bright")) bright = atoi(ARG);
-        else if (!strcmp(a, "--dark")) dark = atoi(ARG);
-        else if (!strcmp(a, "--window")) { if (sscanf(ARG, "%dx%d", &win_w, &win_h) != 2) usage(); }
+        else if (!strcmp(a, "--de-px")) de_px = arg_double(a, ARG);
+        else if (!strcmp(a, "--hue0")) hue0 = (int)arg_long(a, ARG, -1000000000, 1000000000);
+        else if (!strcmp(a, "--hstep")) hstep = (int)arg_long(a, ARG, -1000000, 1000000);
+        else if (!strcmp(a, "--bright")) bright = (int)arg_long(a, ARG, 0, 255);
+        else if (!strcmp(a, "--dark")) dark = (int)arg_long(a, ARG, 0, 255);
+        else if (!strcmp(a, "--window")) {
+            char tail;
+            if (sscanf(ARG, "%dx%d%c", &win_w, &win_h, &tail) != 2 || win_w < 1 || win_h < 1) {
+                fprintf(stderr, "--window: expected WxH with W,H >= 1\n"); return 1;
+            }
+        }
         else usage();
     }
-    if (maxit < 1 || maxit >= (int)INSIDE || zoom_pct <= 0 || zoom_pct >= 100 || de_px <= 0) usage();
+    if (!(zoom_pct > 0 && zoom_pct < 100)) { fprintf(stderr, "--zoom must be between 0 and 100\n"); return 1; }
+    if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
+    if (width < 0) { fprintf(stderr, "--width must be > 0\n"); return 1; }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
     SDL_Window *win;

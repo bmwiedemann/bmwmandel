@@ -73,7 +73,7 @@ static wspan *make_weights(int f, int ss, long o0, int no, long nsrc, long *smin
     double support;
     filt(f, 0, &support);
     double sup = support * ss; /* filter is stretched by the scale factor */
-    wspan *ws = calloc(no, sizeof *ws);
+    wspan *ws = xcalloc(no, sizeof *ws);
     *smin = nsrc; *smax = -1;
     for (int j = 0; j < no; j++) {
         double center = (o0 + j + 0.5) * ss;
@@ -82,7 +82,7 @@ static wspan *make_weights(int f, int ss, long o0, int no, long nsrc, long *smin
         if (a < 0) a = 0;
         if (b > nsrc - 1) b = nsrc - 1;
         ws[j].start = a; ws[j].count = (int)(b - a + 1);
-        ws[j].w = malloc(sizeof(float) * ws[j].count);
+        ws[j].w = xmalloc(sizeof(float) * ws[j].count);
         double sum = 0, tmp[ws[j].count];
         for (long u = a; u <= b; u++) {
             double s;
@@ -146,11 +146,13 @@ int main(int argc, char **argv)
     double de_px = 1.0;
     const char *outname = NULL;
 
+    /* a preset sets everything, so apply it first: the other options then
+       modify it regardless of their position on the command line */
     for (int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-#define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
-        if (!strcmp(a, "--preset")) {
-            const char *p = ARG;
+        if (strcmp(argv[i], "--preset")) continue;
+        if (i + 1 >= argc) usage();
+        const char *p = argv[i + 1];
+        {
             if (!strcmp(p, "full")) {
                 /* fractal.png: 9000x9000 canvas over [-2,1]^2-ish, cropped to 9000x7000 */
                 x1 = -2; y1 = -1.5; span = 3; W = H = 9000; cw = 9000; ch = 7000; cx0 = 0; cy0 = 1000;
@@ -161,29 +163,45 @@ int main(int argc, char **argv)
                 x1 = -0.7518; y1 = 0.1441; span = 0.0154; W = H = 9000; cw = 6750; ch = 9000; cx0 = 1350; cy0 = 0;
                 maxit = 30000; bright = 255; ss = 2; f = F_LANCZOS; im = 1; x87 = 1;
             } else usage();
-        } else if (!strcmp(a, "--x1")) x1 = atof(ARG);
-        else if (!strcmp(a, "--y1")) y1 = atof(ARG);
-        else if (!strcmp(a, "--span")) span = atof(ARG);
-        else if (!strcmp(a, "--canvas")) { if (sscanf(ARG, "%ldx%ld", &W, &H) != 2) usage(); }
-        else if (!strcmp(a, "--crop")) { if (sscanf(ARG, "%ldx%ld+%ld+%ld", &cw, &ch, &cx0, &cy0) != 4) usage(); }
-        else if (!strcmp(a, "--ss")) ss = atoi(ARG);
+        }
+    }
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+#define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
+        char tail;
+        if (!strcmp(a, "--preset")) (void)ARG; /* applied above */
+        else if (!strcmp(a, "--x1")) x1 = arg_double(a, ARG);
+        else if (!strcmp(a, "--y1")) y1 = arg_double(a, ARG);
+        else if (!strcmp(a, "--span")) span = arg_double(a, ARG);
+        else if (!strcmp(a, "--canvas")) {
+            if (sscanf(ARG, "%ldx%ld%c", &W, &H, &tail) != 2 || W < 1 || H < 1 || W > 1000000 || H > 1000000) {
+                fprintf(stderr, "--canvas: expected WxH, 1..1000000\n"); return 1;
+            }
+        }
+        else if (!strcmp(a, "--crop")) {
+            if (sscanf(ARG, "%ldx%ld+%ld+%ld%c", &cw, &ch, &cx0, &cy0, &tail) != 4 || cw < 1 || ch < 1 || cx0 < 0 || cy0 < 0) {
+                fprintf(stderr, "--crop: expected WxH+X+Y with W,H >= 1 and X,Y >= 0\n"); return 1;
+            }
+        }
+        else if (!strcmp(a, "--ss")) ss = (int)arg_long(a, ARG, 1, 64);
         else if (!strcmp(a, "--filter")) {
             const char *p = ARG;
             f = !strcmp(p, "box") ? F_BOX : !strcmp(p, "lanczos") ? F_LANCZOS
               : !strcmp(p, "mitchell") ? F_MITCHELL : !strcmp(p, "triangle") ? F_TRIANGLE : (usage(), 0);
         }
-        else if (!strcmp(a, "--iter")) maxit = atoi(ARG);
-        else if (!strcmp(a, "--hue0")) hue0 = atoi(ARG);
-        else if (!strcmp(a, "--hstep")) hstep = atoi(ARG);
-        else if (!strcmp(a, "--bright")) bright = atoi(ARG);
-        else if (!strcmp(a, "--dark")) dark = atoi(ARG);
+        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        else if (!strcmp(a, "--hue0")) hue0 = (int)arg_long(a, ARG, -1000000000, 1000000000);
+        else if (!strcmp(a, "--hstep")) hstep = (int)arg_long(a, ARG, -1000000, 1000000);
+        else if (!strcmp(a, "--bright")) bright = (int)arg_long(a, ARG, 0, 255);
+        else if (!strcmp(a, "--dark")) dark = (int)arg_long(a, ARG, 0, 255);
         else if (!strcmp(a, "--flip")) flip = 1;
         else if (!strcmp(a, "--float")) { fl32 = 1; x87 = 0; }
         else if (!strcmp(a, "--shade")) {
             const char *p = ARG;
             shade = !strcmp(p, "off") ? 0 : !strcmp(p, "dark") ? 1 : !strcmp(p, "light") ? 2 : (usage(), 0);
         }
-        else if (!strcmp(a, "--de-px")) de_px = atof(ARG);
+        else if (!strcmp(a, "--de-px")) de_px = arg_double(a, ARG);
         else if (!strcmp(a, "--x87")) { x87 = 1; fl32 = 0; }
         else if (!strcmp(a, "--double")) x87 = fl32 = 0;
         else if (!strcmp(a, "--no-cardioid")) use_cardioid = 0;
@@ -194,7 +212,9 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-o")) outname = ARG;
         else usage();
     }
-    if (!outname || ss < 1 || maxit < 1 || maxit >= (int)INSIDE || de_px <= 0) usage();
+    if (!outname) usage();
+    if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
+    if (!(span > 0)) { fprintf(stderr, "--span must be > 0\n"); return 1; }
     if (shade && fl32) { fprintf(stderr, "--shade needs --double or --x87\n"); return 1; }
     if (cw < 0) { cw = W; ch = H; cx0 = cy0 = 0; }
     if (cx0 < 0 || cy0 < 0 || cx0 + cw > W || cy0 + ch > H) { fprintf(stderr, "crop outside canvas\n"); return 1; }
@@ -208,16 +228,14 @@ int main(int argc, char **argv)
     wspan *wy = make_weights(f, ss, cy0, (int)ch, SH, &vy0, &vy1);
     long RW = ux1 - ux0 + 1, RH = vy1 - vy0 + 1;
     fprintf(stderr, "canvas %ldx%ld, ss=%d -> %ldx%ld samples (%.3g Msamples), maxit=%d, %s\n",
-            W, H, ss, RW, RH, RW * RH / 1e6, maxit, fl32 ? "float" : "double");
+            W, H, ss, RW, RH, RW * RH / 1e6, maxit, x87 ? "x87" : fl32 ? "float" : "double");
 
-    itype *it = malloc(sizeof(itype) * RW * RH);
-    if (!it) { perror("malloc"); return 1; }
+    itype *it = xmalloc(sizeof(itype) * RW * RH);
 
     rowfn_t rowfn = pick_rowfn(x87 ? PREC_X87 : fl32 ? PREC_FLOAT : PREC_DOUBLE);
     rowdefn_t rowde = shade ? pick_rowdefn(x87 ? PREC_X87 : PREC_DOUBLE) : NULL;
-    uint8_t *dew = rowde ? malloc((size_t)RW * RH) : NULL; /* distance weights */
+    uint8_t *dew = rowde ? xmalloc((size_t)RW * RH) : NULL; /* distance weights */
     const double inv_thr = 1.0 / (de_px * d * ss);         /* threshold in output pixels */
-    if (rowde && !dew) { perror("malloc"); return 1; }
 
     double t0 = now();
     long done = 0;
@@ -237,17 +255,17 @@ int main(int argc, char **argv)
     fprintf(stderr, "\n  iteration done in %.2fs\n", now() - t0);
 
     /* palette */
-    float (*pal)[3] = malloc(sizeof(float[3]) * (INSIDE + 1));
+    float (*pal)[3] = xmalloc(sizeof(float[3]) * (INSIDE + 1));
     for (int n = 0; n <= (int)INSIDE; n++) {
-        uint32_t c = (n == (int)INSIDE || n >= maxit) ? 0 : ucolor(hue0 + n * hstep, dark, bright);
+        uint32_t c = (n == (int)INSIDE || n >= maxit) ? 0 : ucolor((long)hue0 + (long)n * hstep, dark, bright);
         pal[n][0] = (float)(c >> 16); pal[n][1] = (float)((c >> 8) & 255); pal[n][2] = (float)(c & 255);
     }
 
     /* downscale: vertical pass into a row buffer, then horizontal */
-    uint8_t *img = malloc(3 * cw * ch);
+    uint8_t *img = xmalloc((size_t)3 * cw * ch);
 #pragma omp parallel
     {
-        float *colbuf = malloc(sizeof(float) * 3 * RW);
+        float *colbuf = xmalloc(sizeof(float) * 3 * RW);
 #pragma omp for schedule(dynamic, 4)
         for (long j = 0; j < ch; j++) {
             memset(colbuf, 0, sizeof(float) * 3 * RW);
@@ -315,7 +333,8 @@ int main(int argc, char **argv)
         fwrite(img, 3, cw * ch, fp);
     } else {
         png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-        png_infop info = png_create_info_struct(png);
+        png_infop info = png ? png_create_info_struct(png) : NULL;
+        if (!info) { fprintf(stderr, "libpng init failed\n"); return 1; }
         if (setjmp(png_jmpbuf(png))) { fprintf(stderr, "png error\n"); return 1; }
         png_init_io(png, fp);
         png_set_compression_level(png, 6);

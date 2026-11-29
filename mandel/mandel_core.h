@@ -7,8 +7,11 @@
  */
 #ifndef MANDEL_CORE_H
 #define MANDEL_CORE_H
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #ifdef __AVX512F__
 #include <immintrin.h>
 #endif
@@ -186,7 +189,9 @@ static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxi
 /* ------------------------------------------------------------------ */
 /* palette (UColor.getColorInt)                                       */
 
-static uint32_t ucolor(int hue, int dark, int bright)
+/* hue is long so callers can pass hue0 + n*hstep without int overflow;
+   dark and bright must be 0..255 (callers validate) */
+static uint32_t ucolor(long hue, int dark, int bright)
 {
     const int ff = 255, maxhue = 6 * ff;
     int rgb[3] = {0, 0, 0};
@@ -205,6 +210,48 @@ static uint32_t ucolor(int hue, int dark, int bright)
         rgb[i] = (rgb[i] * dark) / 255;
     }
     return ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
+}
+
+/* ------------------------------------------------------------------ */
+/* small helpers shared by both programs                               */
+
+static void *xmalloc(size_t n)
+{
+    void *p = malloc(n ? n : 1);
+    if (!p) { fprintf(stderr, "out of memory (%zu bytes)\n", n); exit(1); }
+    return p;
+}
+
+static void *xcalloc(size_t n, size_t m)
+{
+    void *p = calloc(n ? n : 1, m ? m : 1);
+    if (!p) { fprintf(stderr, "out of memory (%zu x %zu bytes)\n", n, m); exit(1); }
+    return p;
+}
+
+/* command-line numbers: the whole string must parse and be in range */
+static long arg_long(const char *opt, const char *s, long lo, long hi)
+{
+    char *end;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno || end == s || *end || v < lo || v > hi) {
+        fprintf(stderr, "%s: expected an integer in %ld..%ld, got '%s'\n", opt, lo, hi, s);
+        exit(1);
+    }
+    return v;
+}
+
+static double arg_double(const char *opt, const char *s)
+{
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno || end == s || *end || !isfinite(v)) {
+        fprintf(stderr, "%s: expected a finite number, got '%s'\n", opt, s);
+        exit(1);
+    }
+    return v;
 }
 
 typedef void (*rowfn_t)(double x1, double d, long u0, int n, double y, int maxit, itype *out);
