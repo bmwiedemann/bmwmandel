@@ -505,8 +505,11 @@ static void path_extend_fwd(view_t va, double sa, view_t vb)
     while (k > 0 && nodes[k - 1]->s > sa + 1e-12) k--;
     if (k > 1 && !nodes[k - 1]->need && fabs(nodes[k - 1]->s - sa) <= 1e-12) k--;
     path_remove_from(k);
-    /* keyframes at every integer level crossed, then the new tip */
-    for (double l = floor(sa) + 1; l <= sb + 1e-12; l++)
+    /* keyframes at every integer level crossed, then the new tip.  Start above
+       the last remaining node: the position may sit a hair below a level that
+       already has its keyframe (a step of exactly n levels) */
+    double from = fmax(sa, nodes[nnodes - 1]->s);
+    for (double l = floor(from + 1e-9) + 1; l <= sb + 1e-12; l++)
         path_insert(node_new(l, glide(va, vb, (l - sa) / (sb - sa)), 1));
     if (sb > nodes[nnodes - 1]->s + 1e-9) path_insert(node_new(sb, vb, 0));
 }
@@ -756,6 +759,7 @@ int main(int argc, char **argv)
                     disp = job.v;
                     if (width <= 0) home.d = fmax(3.5 / W, 3.0 / H);
                     home.xl = hx - home.d * W / 2; home.yt = hy + home.d * H / 2;
+                    dref = home.d; /* keyframes stay at whole levels relative to home */
                     path_reset(job.v); s_tgt = s_of(job.v);
                     changed = 1;
                 }
@@ -799,6 +803,9 @@ int main(int argc, char **argv)
                 double mx = e.wheel.mouse_x * pxscale, my = e.wheel.mouse_y * pxscale;
                 mouse_y = (float)my;
                 double step = wy * log2(1.0 / (1.0 - zoom_pct / 100.0)); /* in levels; > 0: in */
+                /* the history has at most MAXNODES nodes; with the zoom limits below
+                   it stays far smaller, but never let an insert fail silently */
+                if (nnodes + (int)fabs(step) + 3 > MAXNODES) break;
                 if (step < 0) {
                     if (s_tgt + step >= nodes[0]->s - 1e-12) {
                         /* walk back along the zoom history: no pointer, no new pixels */
@@ -809,6 +816,11 @@ int main(int argc, char **argv)
                            (the new view contains the start) and extend the path */
                         view_t b = nodes[0]->v;
                         double f = exp2(nodes[0]->s - (s_tgt + step));
+                        /* no further out than 4x the home view: nothing to see, and
+                           every level would cost another keyframe */
+                        double dmax = 4 * fmax(3.5 / W, 3.0 / H);
+                        if (b.d * f > dmax) f = dmax / b.d;
+                        if (f <= 1 + 1e-9) break;
                         double x = b.xl + mx * b.d, y = b.yt - my * b.d;
                         view_t nv = { x - mx * b.d * f, y + my * b.d * f, b.d * f };
                         path_extend_back(nv);
@@ -818,8 +830,11 @@ int main(int argc, char **argv)
                 } else {
                     view_t tv = path_view(s_tgt);
                     double nd = tv.d * exp2(-step);
-                    /* don't zoom past the precision of the arithmetic (x87 too: c is a double) */
-                    double mag = fmax(fabs(tv.xl), fabs(tv.yt)) + 1e-300;
+                    /* don't zoom past the precision of the arithmetic (x87 too: c is a
+                       double).  The set's boundary has |c| >= 0.25, so near the origin
+                       there is nothing to resolve: a floor of 1 bounds the depth (and
+                       the history) to about 44 levels */
+                    double mag = fmax(1.0, fmax(fabs(tv.xl + tv.d * W / 2), fabs(tv.yt - tv.d * H / 2)));
                     double lim = mag * (job.prec == PREC_FLOAT ? 1.2e-7 : 2.2e-16);
                     if (nd < lim) nd = lim;
                     if (nd >= tv.d * (1 - 1e-9)) break;
