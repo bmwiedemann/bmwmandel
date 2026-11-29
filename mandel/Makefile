@@ -13,7 +13,6 @@ mandel: mandel.c mandel_core.h
 	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 mandel_sdl: mandel_sdl.c mandel_core.h
-	@pkg-config --exists sdl3 || { echo "SDL3 not found: install SDL3-devel"; exit 1; }
 	$(CC) $(CFLAGS) $(SDL3_CFLAGS) -o $@ $< $(LDLIBS) $(SDL3_LIBS)
 
 full.png: mandel
@@ -22,5 +21,8 @@ full.png: mandel
 07518+01441.png: mandel
 	./mandel --preset 07518+01441 -o $@
 
+# only what the Makefile itself generates: saved renders (mandel*.png) are yours
 clean:
-	rm -f mandel mandel_sdl *.png *.ppm
+	rm -f mandel mandel_sdl full.png 07518+01441.png
+
+.PHONY: all clean
