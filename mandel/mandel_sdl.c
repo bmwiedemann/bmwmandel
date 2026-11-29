@@ -637,11 +637,13 @@ static void print_cmd(const job_t *j)
     double ds = j->v.d / ss, c = (ss - 1) / 2.0;
     double x1 = j->v.xl - c * ds;
     double y1 = j->v.yt - ((double)H * ss - 1 - c) * ds;
-    char sh[64] = "";
+    char sh[64] = "", pal[96] = "";
     if (j->shade && j->prec != PREC_FLOAT) snprintf(sh, sizeof sh, " --shade %s --de-px %g", shadename[j->shade], j->de_px);
-    printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s%s -o out.png\n",
+    if (hue0 != 1000 || hstep != 70 || bright != 255 || dark != 255)
+        snprintf(pal, sizeof pal, " --hue0 %d --hstep %d --bright %d --dark %d", hue0, hstep, bright, dark);
+    printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s%s%s -o out.png\n",
            x1, y1, j->v.d * W, W, H, ss, j->maxit,
-           j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh);
+           j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh, pal);
     fflush(stdout);
 }
 
@@ -780,18 +782,22 @@ int main(int argc, char **argv)
                 case SDLK_RIGHTBRACKET: job.de_px *= 1.5; changed = 1; break;
                 case SDLK_P: print_cmd(&job); break;
                 case SDLK_S: {
+                    /* save the finished screen render, and describe exactly that
+                       render (the target may already have moved on in this batch
+                       of events).  Background keyframe jobs never write pix. */
                     SDL_LockMutex(mtx);
-                    int complete = pub_gen == fg_gen && pub_time > 0;
-                    view_t pv = pub_view;
-                    SDL_UnlockMutex(mtx);
-                    if (!complete) { printf("still rendering - try again when done\n"); fflush(stdout); break; }
+                    if (!(pub_gen == fg_gen && pub_time > 0)) {
+                        SDL_UnlockMutex(mtx);
+                        printf("still rendering - try again when done\n"); fflush(stdout); break;
+                    }
+                    job_t pj = { .v = pub_view, .maxit = pub_maxit, .prec = pub_prec,
+                                 .shade = pub_shade, .de_px = pub_de_px };
                     char name[256];
-                    snprintf(name, sizeof name, "mandel%+.12f%+.12f_w%.3g.png",
-                             pv.xl + pv.d * W / 2, pv.yt - pv.d * H / 2, pv.d * W);
-                    SDL_LockMutex(mtx); /* the thread is idle; pix holds the full image */
+                    snprintf(name, sizeof name, "mandel%+.17g%+.17g_w%.6g_i%d.png",
+                             pj.v.xl + pj.v.d * W / 2, pj.v.yt - pj.v.d * H / 2, pj.v.d * W, pj.maxit);
                     save_png(name, pix, W, H);
                     SDL_UnlockMutex(mtx);
-                    print_cmd(&job);
+                    print_cmd(&pj);
                     break;
                 }
                 }
