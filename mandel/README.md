@@ -6,7 +6,9 @@
     ./mandel --help
 
 Presets use the slow-but-faithful 80-bit `--x87` iteration (about 1–1.5 min on 16 cores).
-Add `--double` to the command for the AVX-512 path (about 4 s of iteration).
+Add `--double` anywhere on the command line for the AVX-512 path (about 4 s of iteration).
+Other options also modify a preset wherever they appear. The binaries are built with
+`-march=native`, so they are not portable to other CPUs.
 
 ## Interactive viewer (SDL3)
 
@@ -21,7 +23,7 @@ Add `--double` to the command for the AVX-512 path (about 4 s of iteration).
 | left drag | pan (starts a new zoom history) |
 | `+` / `-` | double / halve max iterations (default `--iter 1000`) |
 | `1` `2` `3` | precision: double (AVX-512, the default) / float / x87 |
-| `c` | shading near the set: dark (default) / light / off (original colours) |
+| `c` | shading near the set: cycles light (default) → off (original colours) → dark |
 | `[` / `]` | shading distance threshold ÷/× 1.5 (default `--de-px 1`) |
 | `r` | reset view |
 | `p` | print the matching `mandel` command for a hi-res render of this view |
@@ -58,15 +60,17 @@ so no computation is needed to zoom out. A fresh screen render still runs and sh
 image when you stop.
 
 * **Memory:** about 24 MB per level at 3840×2160 (6 MB at 1920×1080). Double precision
-  allows about 44 levels, so the history never grows beyond about 1.1 GB at 4K. The window
+  allows about 44 levels, and zooming out stops at 4× the home view. So the history never
+  grows beyond about 1.1 GB at 4K. The window
   title shows the history state, e.g. `history 12/12 levels 290 MB`.
 * **Zooming in after a partial unzoom:** this drops the deeper part of the history. The new
   zoom is kept inside the current view, so the path stays nested.
 * **Past the start:** zooming out beyond the start zooms around the pointer and extends the
-  history backward.
+  history backward, up to 4× the home view.
 * **New path:** panning, `r` and resizing the window start a new history.
-* **Parameter changes:** changing iterations, precision or shading re-renders the keyframes
-  in the background.
+* **Parameter changes:** changes that alter the image re-render the keyframes. That means
+  iterations, precision, and shading where it applies (not in float mode; the threshold only
+  while shading is on). Re-rendering happens in the background.
 * **Drawing order:** layers that would be magnified more than 2× are drawn beneath the
   keyframes.
 

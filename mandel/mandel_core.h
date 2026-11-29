@@ -2,8 +2,8 @@
  * mandel_core.h - iteration kernels and UColor palette shared by
  * mandel (batch renderer) and mandel_sdl (interactive viewer).
  *
- * All row kernels compute n samples of one row:
- *     c = (x1 + (u0+i)*d) + i*y,   out[i] = escape count, or INSIDE
+ * All row kernels compute n samples k = 0..n-1 of one row:
+ *     Re c = x1 + (u0+k)*d,  Im c = y,   out[k] = escape count, or INSIDE
  */
 #ifndef MANDEL_CORE_H
 #define MANDEL_CORE_H
@@ -86,14 +86,25 @@ static void row_scalar_ld(double x1, double d, long u0, int n, double y, int max
 }
 
 #ifdef __AVX512F__
+/* vector version of in_main_bulbs(): lanes inside the main cardioid or the
+   period-2 bulb (they never escape) */
+static inline __mmask8 avx512_in_main_bulbs(__m512d cx, double y)
+{
+    const __m512d y2 = _mm512_set1_pd(y * y), y2q = _mm512_set1_pd(0.25 * y * y);
+    __m512d xq = _mm512_sub_pd(cx, _mm512_set1_pd(0.25));
+    __m512d q = _mm512_add_pd(_mm512_mul_pd(xq, xq), y2);
+    __mmask8 card = _mm512_cmp_pd_mask(_mm512_mul_pd(q, _mm512_add_pd(q, xq)), y2q, _CMP_LE_OQ);
+    __m512d xp = _mm512_add_pd(cx, _mm512_set1_pd(1.0));
+    __mmask8 bulb = _mm512_cmp_pd_mask(_mm512_add_pd(_mm512_mul_pd(xp, xp), y2), _mm512_set1_pd(0.0625), _CMP_LE_OQ);
+    return card | bulb;
+}
+
 /* 4 independent vectors of 8 doubles in flight to hide mul/add latency */
 #define UD 4
 static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxit, itype *out)
 {
     const __m512d four = _mm512_set1_pd(4.0), vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
     const __m512d cy = _mm512_set1_pd(y), lane = _mm512_set_pd(7, 6, 5, 4, 3, 2, 1, 0);
-    const __m512d q4 = _mm512_set1_pd(0.25), y2q = _mm512_set1_pd(0.25 * y * y);
-    const __m512d one = _mm512_set1_pd(1.0), c16 = _mm512_set1_pd(0.0625), y2 = _mm512_set1_pd(y * y);
     int i = 0;
     for (; i + 8 * UD <= n; i += 8 * UD) {
         __m512d cx[UD], zx[UD], zy[UD];
@@ -106,14 +117,7 @@ static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxi
             zy[j] = cy;
             res[j] = _mm256_set1_epi32(INSIDE);
             act[j] = 0xFF;
-            if (use_cardioid) {
-                __m512d xq = _mm512_sub_pd(cx[j], q4);
-                __m512d q = _mm512_add_pd(_mm512_mul_pd(xq, xq), y2);
-                __mmask8 card = _mm512_cmp_pd_mask(_mm512_mul_pd(q, _mm512_add_pd(q, xq)), y2q, _CMP_LE_OQ);
-                __m512d xp = _mm512_add_pd(cx[j], one);
-                __mmask8 bulb = _mm512_cmp_pd_mask(_mm512_add_pd(_mm512_mul_pd(xp, xp), y2), c16, _CMP_LE_OQ);
-                act[j] = (__mmask8)~(card | bulb);
-            }
+            if (use_cardioid) act[j] = (__mmask8)~avx512_in_main_bulbs(cx[j], y);
         }
         for (int k = 0; k < maxit; k++) {
             int any = 0;
@@ -325,9 +329,7 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
 {
     const __m512d four = _mm512_set1_pd(4.0), vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
     const __m512d cy = _mm512_set1_pd(y), lane = _mm512_set_pd(7, 6, 5, 4, 3, 2, 1, 0);
-    const __m512d q4 = _mm512_set1_pd(0.25), y2q = _mm512_set1_pd(0.25 * y * y);
     const __m512d one = _mm512_set1_pd(1.0), two = _mm512_set1_pd(2.0);
-    const __m512d c16 = _mm512_set1_pd(0.0625), y2 = _mm512_set1_pd(y * y);
     int i = 0;
     for (; i + 8 * UD <= n; i += 8 * UD) {
         __m512d cx[UD], zx[UD], zy[UD], dx[UD], dy[UD], r2[UD], d2[UD];
@@ -343,14 +345,7 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
             r2[j] = d2[j] = one;
             res[j] = _mm256_set1_epi32(INSIDE);
             act[j] = 0xFF;
-            if (use_cardioid) {
-                __m512d xq = _mm512_sub_pd(cx[j], q4);
-                __m512d q = _mm512_add_pd(_mm512_mul_pd(xq, xq), y2);
-                __mmask8 card = _mm512_cmp_pd_mask(_mm512_mul_pd(q, _mm512_add_pd(q, xq)), y2q, _CMP_LE_OQ);
-                __m512d xp = _mm512_add_pd(cx[j], one);
-                __mmask8 bulb = _mm512_cmp_pd_mask(_mm512_add_pd(_mm512_mul_pd(xp, xp), y2), c16, _CMP_LE_OQ);
-                act[j] = (__mmask8)~(card | bulb);
-            }
+            if (use_cardioid) act[j] = (__mmask8)~avx512_in_main_bulbs(cx[j], y);
         }
         for (int k = 0; k < maxit; k++) {
             int any = 0;

@@ -50,7 +50,7 @@ static double filt(int f, double x, double *support)
 {
     x = fabs(x);
     switch (f) {
-    case F_BOX: *support = 0.5; return x < 0.5 ? 1 : (x == 0.5 ? 0.5 : 0);
+    case F_BOX: *support = 0.5; return x <= 0.5; /* make_weights uses plain box weights */
     case F_TRIANGLE: *support = 1; return x < 1 ? 1 - x : 0;
     case F_LANCZOS: *support = 3; return x < 3 ? sinc(x) * sinc(x / 3) : 0;
     case F_MITCHELL: {
