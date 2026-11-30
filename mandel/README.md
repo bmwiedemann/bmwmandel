@@ -141,3 +141,7 @@ iteration count depends on exactly how the old compiler spilled x87 registers.
 `--flip` puts y1 at the bottom (math orientation). `--hue0/--hstep/--bright/--dark`
 set the palette. `--filter box|lanczos|mitchell|triangle` and `--resize exact` select a
 plain float resampler. Iteration counts are stored as uint16, so `--iter` must be < 65535.
+
+## License
+
+GPL-2.0-or-later; see [COPYING](COPYING).

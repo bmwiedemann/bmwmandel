@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 CC      = gcc
 # -ffp-contract=off: keep a*b+c as separate mul/add (no FMA) so results match
 # the plain IEEE double arithmetic of the original Java/C code
