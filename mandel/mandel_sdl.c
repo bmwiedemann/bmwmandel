@@ -24,7 +24,7 @@
  *                    past its start, around the pointer
  *   left drag        pan (starts a new zoom history)
  *   + / -            double / halve max iterations
- *   1 / 2 / 3        precision: double (AVX-512) / float (AVX-512) / x87 80-bit
+ *   1 / 2 / 3        precision: double / float (both SIMD) / x87 80-bit
  *   c                shading near the set: dark / light / off (original colours)
  *   [ / ]            shading distance threshold smaller / larger
  *   r                reset view
@@ -739,6 +739,7 @@ int main(int argc, char **argv)
     if (!(iter_lv >= 0 && iter_lv < 1e6)) { fprintf(stderr, "--iter-double must be >= 0\n"); return 1; }
     if (width < 0) { fprintf(stderr, "--width must be > 0\n"); return 1; }
 
+    simd_level(); /* detect the CPU once, before the render thread starts */
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
     SDL_Window *win;
     if (win_w > 0)
@@ -763,7 +764,7 @@ int main(int argc, char **argv)
     SDL_GetWindowSize(win, &ww, &wh);
     double pxscale = ww > 0 ? (double)nw / ww : 1.0; /* window coords -> pixels */
     set_size(ren, nw, nh);
-    fprintf(stderr, "render size %dx%d (%.2f px per window unit)\n", W, H, pxscale);
+    fprintf(stderr, "render size %dx%d (%.2f px per window unit), %s kernels\n", W, H, pxscale, simd_name());
 
     view_t home;
     {
@@ -1019,10 +1020,11 @@ int main(int argc, char **argv)
                 if (nodes[i]->need) { nk++; nk_done += nodes[i]->complete && node_params_match(nodes[i], &job); }
             int bg_busy = !thread_idle || taken_gen != req_gen;
             SDL_UnlockMutex(mtx);
-            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s  shade=%s  "
+            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s%s%s  shade=%s  "
                      "history %d/%d levels %.0f MB  %s",
                      job.v.xl + job.v.d * W / 2, job.v.yt - job.v.d * H / 2, job.v.d * W,
                      home.d / job.v.d, iter_at(job.maxit, job.v), precname[job.prec],
+                     job.prec == PREC_X87 ? "" : "/", job.prec == PREC_X87 ? "" : simd_name(),
                      job.prec == PREC_FLOAT ? "n/a" : shadename[job.shade],
                      nk_done, nk, hist_bytes / 1048576.0, busy ? "rendering..." : "");
             if (!busy) snprintf(t + strlen(t), sizeof t - strlen(t), "%.2fs", last_time);

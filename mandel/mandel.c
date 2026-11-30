@@ -142,8 +142,8 @@ static void usage(void)
         "  --flip              put y1 at the bottom (math orientation)\n"
         "  --x87               80-bit long double scalar iteration (slow; mimics the\n"
         "                      2007 i686 build -- presets enable it)\n"
-        "  --double            AVX-512 IEEE double iteration (fast; default)\n"
-        "  --float             32-bit float iteration (16 lanes, faster, less exact)\n"
+        "  --double            IEEE double iteration, AVX-512/AVX2 (fast; default)\n"
+        "  --float             32-bit float iteration (faster, less exact)\n"
         "  --shade M           off|dark|light: fade samples closer to the set than\n"
         "                      --de-px output pixels to black/white, using a distance\n"
         "                      estimate (default off; not with --float)\n"
@@ -243,8 +243,9 @@ int main(int argc, char **argv)
     wspan *wx = make_weights(f, ss, cx0, (int)cw, SW, &ux0, &ux1);
     wspan *wy = make_weights(f, ss, cy0, (int)ch, SH, &vy0, &vy1);
     long RW = ux1 - ux0 + 1, RH = vy1 - vy0 + 1;
-    fprintf(stderr, "canvas %ldx%ld, ss=%d -> %ldx%ld samples (%.3g Msamples), maxit=%d, %s\n",
-            W, H, ss, RW, RH, RW * RH / 1e6, maxit, x87 ? "x87" : fl32 ? "float" : "double");
+    fprintf(stderr, "canvas %ldx%ld, ss=%d -> %ldx%ld samples (%.3g Msamples), maxit=%d, %s%s%s\n",
+            W, H, ss, RW, RH, RW * RH / 1e6, maxit, x87 ? "x87" : fl32 ? "float" : "double",
+            x87 ? "" : " ", x87 ? "" : simd_name());
 
     itype *it = xmalloc(sizeof(itype) * RW * RH);
 

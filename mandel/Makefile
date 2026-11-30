@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 CC      ?= gcc
 # CFLAGS may be overridden (e.g. by a distribution build with its own optflags);
-# drop -march=native for a portable binary (the AVX-512 path is then compiled out)
+# a portable build (without -march=native) still uses AVX2/AVX-512 when the
+# CPU has them: the kernels are picked at run time
 CFLAGS  ?= -O3 -march=native
 # -ffp-contract=off: keep a*b+c as separate mul/add (no FMA) so results match
 # the plain IEEE double arithmetic of the original Java/C code

@@ -1,4 +1,4 @@
-# mandel – C/AVX-512 port of Fractal.java / fractal.c
+# mandel – C/SIMD port of Fractal.java / fractal.c
 
     make
     ./mandel --preset full        -o full.png          # ≈ ../fractal.png
@@ -6,9 +6,26 @@
     ./mandel --help
 
 Presets use the slow-but-faithful 80-bit `--x87` iteration (about 1–1.5 min on 16 cores).
-Add `--double` anywhere on the command line for the AVX-512 path (about 4 s of iteration).
-Other options also modify a preset wherever they appear. The binaries are built with
-`-march=native`, so they are not portable to other CPUs.
+Add `--double` anywhere on the command line for the SIMD path (about 4 s of iteration with AVX-512).
+Other options also modify a preset wherever they appear.
+
+### SIMD kernels
+
+On x86-64 the double and float iteration has AVX-512 and AVX2+FMA kernels in addition to
+plain scalar C. The fastest one the CPU supports is picked at run time, so a portable build
+(e.g. `make CFLAGS=-O2`, as distributions do) runs at about the speed of a `-march=native`
+one. The default `make` still uses `-O3 -march=native`. All kernels give bit-identical
+iteration counts. `mandel` prints the kernel set it uses (`double avx512`). `mandel_sdl`
+shows it in the window title. Set `MANDEL_SIMD=scalar|avx2|avx512` to choose a lower one,
+for example for benchmarking.
+
+Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, generic `-O2`):
+
+| kernels | `--double` | `--float` | `--double --shade light` |
+|---|---|---|---|
+| avx512 | 1.3 s | 0.7 s | 1.4 s |
+| avx2 | 2.4 s | 1.2 s | 2.9 s |
+| scalar | 14.2 s | 14.2 s | 17.5 s |
 
 ## Interactive viewer (SDL3)
 
@@ -22,7 +39,7 @@ Other options also modify a preset wherever they appear. The binaries are built 
 | mouse wheel down | zoom out back along the zoom history (independent of the pointer); past its start, around the pointer |
 | left drag | pan (starts a new zoom history) |
 | `+` / `-` | double / halve the base iteration count (default `--iter 1000`) |
-| `1` `2` `3` | precision: double (AVX-512, the default) / float / x87 |
+| `1` `2` `3` | precision: double (SIMD, the default) / float (SIMD) / x87 |
 | `c` | shading near the set: cycles light (default) → off (original colours) → dark |
 | `[` / `]` | shading distance threshold ÷/× 1.5 (default `--de-px 1`) |
 | `r` | reset view |
@@ -133,8 +150,8 @@ Match against the originals (fraction of identical pixels, fraction within ±2):
 | | fractal.png | fractal-07518+01441.png |
 |---|---|---|
 | `--x87` (preset) | 99.4 % / 99.7 % | 94.2 % / 97.3 % |
-| `--double` (AVX-512) | 99.4 % / 99.7 % | 87.8 % / 92.9 % |
-| `--float` (AVX-512, 16 lanes) | 97.6 % / 98.2 % | 73.7 % / 77.3 % |
+| `--double` (SIMD) | 99.4 % / 99.7 % | 87.8 % / 92.9 % |
+| `--float` (SIMD) | 97.6 % / 98.2 % | 73.7 % / 77.3 % |
 
 The remaining differences are in chaotic pixel-noise areas near the set boundary. There the
 iteration count depends on exactly how the old compiler spilled x87 registers.

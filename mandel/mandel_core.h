@@ -28,8 +28,25 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#ifdef __AVX512F__
+#include <string.h>
+
+/* On x86-64 the AVX2 and AVX-512 kernels are always compiled (per-function
+   target attributes), and pick_rowfn() selects one at run time from the CPU
+   features, so a generic -O2 build is nearly as fast as a -march=native one. */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define MANDEL_X86 1
 #include <immintrin.h>
+/* fully unroll the loops over the independent vectors also at -O2, so their
+   state stays in registers */
+#if defined(__clang__)
+#define UNROLL _Pragma("clang loop unroll(full)")
+#elif __GNUC__ >= 8
+#define UNROLL _Pragma("GCC unroll 16")
+#else
+#define UNROLL
+#endif
+#define TGT_AVX2   __attribute__((target("avx2,fma")))
+#define TGT_AVX512 __attribute__((target("avx512f,avx512vl,avx512dq,avx2,fma")))
 #endif
 
 #define INSIDE 0xFFFFu
@@ -101,10 +118,10 @@ static void row_scalar_ld(double x1, double d, long u0, int n, double y, int max
     }
 }
 
-#ifdef __AVX512F__
+#ifdef MANDEL_X86
 /* vector version of in_main_bulbs(): lanes inside the main cardioid or the
    period-2 bulb (they never escape) */
-static inline __mmask8 avx512_in_main_bulbs(__m512d cx, double y)
+TGT_AVX512 static inline __mmask8 avx512_in_main_bulbs(__m512d cx, double y)
 {
     const __m512d y2 = _mm512_set1_pd(y * y), y2q = _mm512_set1_pd(0.25 * y * y);
     __m512d xq = _mm512_sub_pd(cx, _mm512_set1_pd(0.25));
@@ -117,7 +134,7 @@ static inline __mmask8 avx512_in_main_bulbs(__m512d cx, double y)
 
 /* 4 independent vectors of 8 doubles in flight to hide mul/add latency */
 #define UD 4
-static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+TGT_AVX512 static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxit, itype *out)
 {
     const __m512d four = _mm512_set1_pd(4.0), vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
     const __m512d cy = _mm512_set1_pd(y), lane = _mm512_set_pd(7, 6, 5, 4, 3, 2, 1, 0);
@@ -126,6 +143,7 @@ static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxi
         __m512d cx[UD], zx[UD], zy[UD];
         __m256i res[UD];
         __mmask8 act[UD];
+        UNROLL
         for (int j = 0; j < UD; j++) {
             __m512d idx = _mm512_add_pd(_mm512_set1_pd((double)(u0 + i + 8 * j)), lane);
             cx[j] = _mm512_add_pd(vx1, _mm512_mul_pd(idx, vd));
@@ -137,6 +155,7 @@ static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxi
         }
         for (int k = 0; k < maxit; k++) {
             int any = 0;
+            UNROLL
             for (int j = 0; j < UD; j++) {
                 __m512d sx = _mm512_mul_pd(zx[j], zx[j]);
                 __m512d sy = _mm512_mul_pd(zy[j], zy[j]);
@@ -150,6 +169,7 @@ static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxi
             }
             if (!any) break;
         }
+        UNROLL
         for (int j = 0; j < UD; j++)
             _mm_storeu_si128((__m128i *)(out + i + 8 * j), _mm256_cvtepi32_epi16(res[j]));
     }
@@ -157,7 +177,7 @@ static void row_avx512_d(double x1, double d, long u0, int n, double y, int maxi
 }
 
 #define UF 4
-static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+TGT_AVX512 static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxit, itype *out)
 {
     const __m512 four = _mm512_set1_ps(4.0f), cy = _mm512_set1_ps((float)y);
     const __m512d vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
@@ -167,6 +187,7 @@ static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxi
         __m512 cx[UF], zx[UF], zy[UF];
         __m512i res[UF];
         __mmask16 act[UF];
+        UNROLL
         for (int j = 0; j < UF; j++) {
             /* coordinates computed in double, then rounded to float */
             __m512d i0 = _mm512_add_pd(_mm512_set1_pd((double)(u0 + i + 16 * j)), lane);
@@ -187,6 +208,7 @@ static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxi
         }
         for (int k = 0; k < maxit; k++) {
             int any = 0;
+            UNROLL
             for (int j = 0; j < UF; j++) {
                 __m512 sx = _mm512_mul_ps(zx[j], zx[j]);
                 __m512 sy = _mm512_mul_ps(zy[j], zy[j]);
@@ -199,8 +221,125 @@ static void row_avx512_f(double x1, double d, long u0, int n, double y, int maxi
             }
             if (!any) break;
         }
+        UNROLL
         for (int j = 0; j < UF; j++)
             _mm256_storeu_si256((__m256i *)(out + i + 16 * j), _mm512_cvtepi32_epi16(res[j]));
+    }
+    if (i < n) row_scalar_f(x1, d, u0 + i, n - i, y, maxit, out + i);
+}
+
+/* AVX2 + FMA (Haswell and later): the same arithmetic as the AVX-512
+   kernels with 4 doubles / 8 floats per vector, so results are identical.
+   Lanes that have escaped keep iterating (their z may run off to inf/NaN),
+   but they are excluded by the act mask, so only the speed is affected. */
+TGT_AVX2 static inline __m256d avx2_in_main_bulbs(__m256d cx, double y)
+{
+    const __m256d y2 = _mm256_set1_pd(y * y), y2q = _mm256_set1_pd(0.25 * y * y);
+    __m256d xq = _mm256_sub_pd(cx, _mm256_set1_pd(0.25));
+    __m256d q = _mm256_add_pd(_mm256_mul_pd(xq, xq), y2);
+    __m256d card = _mm256_cmp_pd(_mm256_mul_pd(q, _mm256_add_pd(q, xq)), y2q, _CMP_LE_OQ);
+    __m256d xp = _mm256_add_pd(cx, _mm256_set1_pd(1.0));
+    __m256d bulb = _mm256_cmp_pd(_mm256_add_pd(_mm256_mul_pd(xp, xp), y2), _mm256_set1_pd(0.0625), _CMP_LE_OQ);
+    return _mm256_or_pd(card, bulb);
+}
+
+#ifndef UA
+#define UA 4
+#endif
+TGT_AVX2 static void row_avx2_d(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+{
+    const __m256d four = _mm256_set1_pd(4.0), vd = _mm256_set1_pd(d), vx1 = _mm256_set1_pd(x1);
+    const __m256d cy = _mm256_set1_pd(y), lane = _mm256_set_pd(3, 2, 1, 0);
+    const __m256d all = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+    int i = 0;
+    for (; i + 4 * UA <= n; i += 4 * UA) {
+        __m256d cx[UA], zx[UA], zy[UA], act[UA];
+        __m256i res[UA];
+        UNROLL
+        for (int j = 0; j < UA; j++) {
+            __m256d idx = _mm256_add_pd(_mm256_set1_pd((double)(u0 + i + 4 * j)), lane);
+            cx[j] = _mm256_add_pd(vx1, _mm256_mul_pd(idx, vd));
+            zx[j] = cx[j];
+            zy[j] = cy;
+            res[j] = _mm256_set1_epi64x(INSIDE);
+            act[j] = use_cardioid ? _mm256_andnot_pd(avx2_in_main_bulbs(cx[j], y), all) : all;
+        }
+        for (int k = 0; k < maxit; k++) {
+            int any = 0;
+            const __m256i vk = _mm256_set1_epi64x(k);
+            UNROLL
+            for (int j = 0; j < UA; j++) {
+                __m256d sx = _mm256_mul_pd(zx[j], zx[j]);
+                __m256d sy = _mm256_mul_pd(zy[j], zy[j]);
+                __m256d esc = _mm256_and_pd(_mm256_cmp_pd(_mm256_add_pd(sx, sy), four, _CMP_GT_OQ), act[j]);
+                res[j] = _mm256_blendv_epi8(res[j], vk, _mm256_castpd_si256(esc));
+                act[j] = _mm256_andnot_pd(esc, act[j]);
+                zy[j] = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = _mm256_add_pd(_mm256_sub_pd(sx, sy), cx[j]);
+                any |= _mm256_movemask_pd(act[j]);
+            }
+            if (!any) break;
+        }
+        UNROLL
+        for (int j = 0; j < UA; j++) {
+            long long r[4];
+            _mm256_storeu_si256((__m256i *)r, res[j]);
+            for (int l = 0; l < 4; l++) out[i + 4 * j + l] = (itype)r[l];
+        }
+    }
+    if (i < n) row_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i);
+}
+
+#ifndef UAF
+#define UAF 4
+#endif
+TGT_AVX2 static void row_avx2_f(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+{
+    const __m256 four = _mm256_set1_ps(4.0f), cy = _mm256_set1_ps((float)y);
+    const __m256d vd = _mm256_set1_pd(d), vx1 = _mm256_set1_pd(x1);
+    const __m256d lane = _mm256_set_pd(3, 2, 1, 0);
+    int i = 0;
+    for (; i + 8 * UAF <= n; i += 8 * UAF) {
+        __m256 cx[UAF], zx[UAF], zy[UAF], act[UAF];
+        __m256i res[UAF];
+        UNROLL
+        for (int j = 0; j < UAF; j++) {
+            /* coordinates computed in double, then rounded to float */
+            __m256d i0 = _mm256_add_pd(_mm256_set1_pd((double)(u0 + i + 8 * j)), lane);
+            __m256d i1 = _mm256_add_pd(_mm256_set1_pd((double)(u0 + i + 8 * j + 4)), lane);
+            __m128 lo = _mm256_cvtpd_ps(_mm256_add_pd(vx1, _mm256_mul_pd(i0, vd)));
+            __m128 hi = _mm256_cvtpd_ps(_mm256_add_pd(vx1, _mm256_mul_pd(i1, vd)));
+            cx[j] = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+            zx[j] = cx[j];
+            zy[j] = cy;
+            res[j] = _mm256_set1_epi32(INSIDE);
+            int m[8];
+            for (int l = 0; l < 8; l++)
+                m[l] = use_cardioid && in_main_bulbs(x1 + (double)(u0 + i + 8 * j + l) * d, y) ? 0 : -1;
+            act[j] = _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i *)m));
+        }
+        for (int k = 0; k < maxit; k++) {
+            int any = 0;
+            const __m256i vk = _mm256_set1_epi32(k);
+            UNROLL
+            for (int j = 0; j < UAF; j++) {
+                __m256 sx = _mm256_mul_ps(zx[j], zx[j]);
+                __m256 sy = _mm256_mul_ps(zy[j], zy[j]);
+                __m256 esc = _mm256_and_ps(_mm256_cmp_ps(_mm256_add_ps(sx, sy), four, _CMP_GT_OQ), act[j]);
+                res[j] = _mm256_blendv_epi8(res[j], vk, _mm256_castps_si256(esc));
+                act[j] = _mm256_andnot_ps(esc, act[j]);
+                zy[j] = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = _mm256_add_ps(_mm256_sub_ps(sx, sy), cx[j]);
+                any |= _mm256_movemask_ps(act[j]);
+            }
+            if (!any) break;
+        }
+        UNROLL
+        for (int j = 0; j < UAF; j++) {
+            int r[8];
+            _mm256_storeu_si256((__m256i *)r, res[j]);
+            for (int l = 0; l < 8; l++) out[i + 8 * j + l] = (itype)r[l];
+        }
     }
     if (i < n) row_scalar_f(x1, d, u0 + i, n - i, y, maxit, out + i);
 }
@@ -278,14 +417,55 @@ typedef void (*rowfn_t)(double x1, double d, long u0, int n, double y, int maxit
 
 enum { PREC_DOUBLE, PREC_FLOAT, PREC_X87 };
 
+/* ------------------------------------------------------------------ */
+/* run-time SIMD selection                                            */
+
+enum { SIMD_SCALAR, SIMD_AVX2, SIMD_AVX512 };
+static const char *const simd_names[] = { "scalar", "avx2", "avx512" };
+static int simd_cached = -1;
+
+/* best kernel set this CPU (and OS) supports, lowered by MANDEL_SIMD=
+   scalar|avx2|avx512 for testing.  Call once from main() before starting
+   threads; later calls just return the cached value. */
+static int simd_level(void)
+{
+    if (simd_cached >= 0) return simd_cached;
+    int best = SIMD_SCALAR;
+#ifdef MANDEL_X86
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512dq"))
+        best = SIMD_AVX512;
+    else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+        best = SIMD_AVX2;
+#endif
+    const char *e = getenv("MANDEL_SIMD");
+    if (e && *e) {
+        int want = -1;
+        for (int i = 0; i <= SIMD_AVX512; i++)
+            if (!strcmp(e, simd_names[i])) want = i;
+        if (want < 0)
+            fprintf(stderr, "MANDEL_SIMD: expected scalar, avx2 or avx512, got '%s'\n", e);
+        else if (want > best)
+            fprintf(stderr, "MANDEL_SIMD=%s: not supported here, using %s\n", e, simd_names[best]);
+        else
+            best = want;
+    }
+    return simd_cached = best;
+}
+
+static inline const char *simd_name(void) { return simd_names[simd_level()]; }
+
 static inline rowfn_t pick_rowfn(int prec)
 {
     if (prec == PREC_X87) return row_scalar_ld;
-#ifdef __AVX512F__
-    return prec == PREC_FLOAT ? row_avx512_f : row_avx512_d;
-#else
-    return prec == PREC_FLOAT ? row_scalar_f : row_scalar_d;
+#ifdef MANDEL_X86
+    switch (simd_level()) {
+    case SIMD_AVX512: return prec == PREC_FLOAT ? row_avx512_f : row_avx512_d;
+    case SIMD_AVX2:   return prec == PREC_FLOAT ? row_avx2_f : row_avx2_d;
+    }
 #endif
+    return prec == PREC_FLOAT ? row_scalar_f : row_scalar_d;
 }
 
 /* ------------------------------------------------------------------ */
@@ -339,8 +519,8 @@ static void NAME(double x1, double d, long u0, int n, double y, int maxit,      
 DEFINE_ROW_DE_SCALAR(row_de_scalar_d, double)
 DEFINE_ROW_DE_SCALAR(row_de_scalar_ld, long double)
 
-#ifdef __AVX512F__
-static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int maxit,
+#ifdef MANDEL_X86
+TGT_AVX512 static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int maxit,
                             itype *out, uint8_t *w, double inv_thr)
 {
     const __m512d four = _mm512_set1_pd(4.0), vd = _mm512_set1_pd(d), vx1 = _mm512_set1_pd(x1);
@@ -351,6 +531,7 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
         __m512d cx[UD], zx[UD], zy[UD], dx[UD], dy[UD], r2[UD], d2[UD];
         __m256i res[UD];
         __mmask8 act[UD];
+        UNROLL
         for (int j = 0; j < UD; j++) {
             __m512d idx = _mm512_add_pd(_mm512_set1_pd((double)(u0 + i + 8 * j)), lane);
             cx[j] = _mm512_add_pd(vx1, _mm512_mul_pd(idx, vd));
@@ -365,6 +546,7 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
         }
         for (int k = 0; k < maxit; k++) {
             int any = 0;
+            UNROLL
             for (int j = 0; j < UD; j++) {
                 __m512d sx = _mm512_mul_pd(zx[j], zx[j]);
                 __m512d sy = _mm512_mul_pd(zy[j], zy[j]);
@@ -389,6 +571,7 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
             }
             if (!any) break;
         }
+        UNROLL
         for (int j = 0; j < UD; j++) {
             _mm_storeu_si128((__m128i *)(out + i + 8 * j), _mm256_cvtepi32_epi16(res[j]));
             double rr[8], dd[8];
@@ -396,6 +579,73 @@ static void row_de_avx512_d(double x1, double d, long u0, int n, double y, int m
             _mm512_storeu_pd(dd, d2[j]);
             for (int l = 0; l < 8; l++) {
                 int o = i + 8 * j + l;
+                w[o] = out[o] == INSIDE ? 0 : de_weight(0.5 * log(rr[l]) * sqrt(rr[l] / dd[l]) * inv_thr);
+            }
+        }
+    }
+    if (i < n) row_de_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i, w + i, inv_thr);
+}
+
+TGT_AVX2 static void row_de_avx2_d(double x1, double d, long u0, int n, double y, int maxit,
+                                   itype *out, uint8_t *w, double inv_thr)
+{
+    const __m256d four = _mm256_set1_pd(4.0), vd = _mm256_set1_pd(d), vx1 = _mm256_set1_pd(x1);
+    const __m256d cy = _mm256_set1_pd(y), lane = _mm256_set_pd(3, 2, 1, 0);
+    const __m256d one = _mm256_set1_pd(1.0), two = _mm256_set1_pd(2.0);
+    const __m256d all = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+    int i = 0;
+    for (; i + 4 * UA <= n; i += 4 * UA) {
+        __m256d cx[UA], zx[UA], zy[UA], dx[UA], dy[UA], r2[UA], d2[UA], act[UA];
+        __m256i res[UA];
+        UNROLL
+        for (int j = 0; j < UA; j++) {
+            __m256d idx = _mm256_add_pd(_mm256_set1_pd((double)(u0 + i + 4 * j)), lane);
+            cx[j] = _mm256_add_pd(vx1, _mm256_mul_pd(idx, vd));
+            zx[j] = cx[j];
+            zy[j] = cy;
+            dx[j] = one;
+            dy[j] = _mm256_setzero_pd();
+            r2[j] = d2[j] = one;
+            res[j] = _mm256_set1_epi64x(INSIDE);
+            act[j] = use_cardioid ? _mm256_andnot_pd(avx2_in_main_bulbs(cx[j], y), all) : all;
+        }
+        for (int k = 0; k < maxit; k++) {
+            int any = 0;
+            UNROLL
+            for (int j = 0; j < UA; j++) {
+                __m256d sx = _mm256_mul_pd(zx[j], zx[j]);
+                __m256d sy = _mm256_mul_pd(zy[j], zy[j]);
+                __m256d s = _mm256_add_pd(sx, sy);
+                __m256d esc = _mm256_and_pd(_mm256_cmp_pd(s, four, _CMP_GT_OQ), act[j]);
+                if (_mm256_movemask_pd(esc)) {
+                    res[j] = _mm256_blendv_epi8(res[j], _mm256_set1_epi64x(k), _mm256_castpd_si256(esc));
+                    r2[j] = _mm256_blendv_pd(r2[j], s, esc);
+                    d2[j] = _mm256_blendv_pd(d2[j],
+                            _mm256_fmadd_pd(dx[j], dx[j], _mm256_mul_pd(dy[j], dy[j])), esc);
+                    act[j] = _mm256_andnot_pd(esc, act[j]);
+                }
+                /* derivative (not bit-critical, FMA is fine): dz = 2 z dz + 1 */
+                __m256d t = _mm256_fmsub_pd(zx[j], dx[j], _mm256_mul_pd(zy[j], dy[j]));
+                __m256d u = _mm256_fmadd_pd(zx[j], dy[j], _mm256_mul_pd(zy[j], dx[j]));
+                dx[j] = _mm256_fmadd_pd(two, t, one);
+                dy[j] = _mm256_mul_pd(two, u);
+                /* z exactly as in row_avx2_d */
+                zy[j] = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = _mm256_add_pd(_mm256_sub_pd(sx, sy), cx[j]);
+                any |= _mm256_movemask_pd(act[j]);
+            }
+            if (!any) break;
+        }
+        UNROLL
+        for (int j = 0; j < UA; j++) {
+            long long r[4];
+            double rr[4], dd[4];
+            _mm256_storeu_si256((__m256i *)r, res[j]);
+            _mm256_storeu_pd(rr, r2[j]);
+            _mm256_storeu_pd(dd, d2[j]);
+            for (int l = 0; l < 4; l++) {
+                int o = i + 4 * j + l;
+                out[o] = (itype)r[l];
                 w[o] = out[o] == INSIDE ? 0 : de_weight(0.5 * log(rr[l]) * sqrt(rr[l] / dd[l]) * inv_thr);
             }
         }
@@ -410,11 +660,13 @@ static inline rowdefn_t pick_rowdefn(int prec)
 {
     if (prec == PREC_X87) return row_de_scalar_ld;
     if (prec == PREC_FLOAT) return NULL;
-#ifdef __AVX512F__
-    return row_de_avx512_d;
-#else
-    return row_de_scalar_d;
+#ifdef MANDEL_X86
+    switch (simd_level()) {
+    case SIMD_AVX512: return row_de_avx512_d;
+    case SIMD_AVX2:   return row_de_avx2_d;
+    }
 #endif
+    return row_de_scalar_d;
 }
 
 #endif
