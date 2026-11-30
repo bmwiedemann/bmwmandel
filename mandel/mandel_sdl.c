@@ -81,7 +81,8 @@ typedef struct { double xl, yt, d; } view_t;
 
 typedef struct {
     view_t v;
-    int maxit, prec;
+    int maxit;           /* iterations at the home view; see iter_at() */
+    int prec;
     int focus_row;       /* render bands starting from this row */
     int shade;           /* SHADE_*: colour pixels by distance estimate */
     double de_px;        /* distance (in pixels) below which pixels fade */
@@ -104,6 +105,22 @@ static inline uint32_t shade_px(uint32_t c, unsigned w, int mode)
 }
 
 /* ---- shared state between UI thread and render thread ---- */
+static double dref;               /* scale of level 0 (the home view) */
+static double s_of(view_t v) { return log2(dref / v.d); }
+
+/* iteration depth follows the zoom: the base count (--iter, '+'/'-') applies
+   at the home view and doubles every iter_lv levels deeper, continuously, so
+   zooming in raises it smoothly and zooming out lowers it again.  Images are
+   compared by their base count: each one has the depth that belongs to its
+   own view.  iter_lv = 0 keeps the count fixed. */
+static double iter_lv = 7.0;
+static int iter_at(int base, view_t v)
+{
+    if (iter_lv <= 0) return base;
+    double it = base * exp2(fmax(0.0, s_of(v)) / iter_lv);
+    return it < INSIDE - 1 ? (int)lround(it) : (int)INSIDE - 1;
+}
+
 static int W, H, NB;              /* render size in pixels, number of bands */
 static uint32_t *pix;             /* ARGB band results, protected by mtx */
 static SDL_Mutex *mtx;
@@ -202,8 +219,9 @@ static int render_thread(void *arg)
         rowfn_t rowfn = pick_rowfn(job.prec);
         rowdefn_t rowde = job.shade ? pick_rowdefn(job.prec) : NULL;
         const double inv_thr = 1.0 / (job.de_px * job.v.d);
-        build_palette(job.maxit);
         const view_t v = job.v;
+        const int maxit = iter_at(job.maxit, v);
+        build_palette(maxit);
 
         /* band order: start at the focus band, then alternate outward */
         int fb = job.focus_row / BAND;
@@ -233,11 +251,11 @@ static int render_thread(void *arg)
                 double y = v.yt - (double)(y0 + j) * v.d;
                 if (rowde) {
                     uint8_t *wr = wt + (long)j * W + x0;
-                    rowde(v.xl, v.d, x0, len, y, job.maxit, r, wr, inv_thr);
+                    rowde(v.xl, v.d, x0, len, y, maxit, r, wr, inv_thr);
                     for (int i = 0; i < len; i++)
-                        o[i] = r[i] >= job.maxit ? palette[r[i]] : shade_px(palette[r[i]], wr[i], job.shade);
+                        o[i] = r[i] >= maxit ? palette[r[i]] : shade_px(palette[r[i]], wr[i], job.shade);
                 } else {
-                    rowfn(v.xl, v.d, x0, len, y, job.maxit, r);
+                    rowfn(v.xl, v.d, x0, len, y, maxit, r);
                     for (int i = 0; i < len; i++) o[i] = palette[r[i]];
                 }
             }
@@ -468,8 +486,6 @@ static int views_close(view_t s, view_t t)
 }
 
 /* ---- zoom history (path) ---- */
-static double dref;               /* scale of level 0 (the home view) */
-static double s_of(view_t v) { return log2(dref / v.d); }
 
 static node_t *node_new(double sl, view_t v, int need)
 {
@@ -659,7 +675,7 @@ static void print_cmd(const job_t *j)
     if (hue0 != 1000 || hstep != 70 || bright != 255 || dark != 255)
         snprintf(pal, sizeof pal, " --hue0 %d --hstep %d --bright %d --dark %d", hue0, hstep, bright, dark);
     printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s%s%s -o out.png\n",
-           x1, y1, j->v.d * W, W, H, ss, j->maxit,
+           x1, y1, j->v.d * W, W, H, ss, iter_at(j->maxit, j->v),
            j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh, pal);
     fflush(stdout);
 }
@@ -670,7 +686,9 @@ static void usage(void)
         "usage: mandel_sdl [options]\n"
         "  --x X --y Y         center (default -0.5 0)\n"
         "  --width S           visible complex width (default 3.5, or fits height 3)\n"
-        "  --iter N            max iterations (default 1000, < 65535)\n"
+        "  --iter N            max iterations at the home view (default 1000)\n"
+        "  --iter-double L     ... doubling every L zoom levels (factor 2 each;\n"
+        "                      default 7, 0 = fixed); capped at 65534\n"
         "  --zoom PCT          zoom step per wheel notch in percent (default 20)\n"
         "  --double | --float | --x87   iteration precision (default --double)\n"
         "  --shade M           dark|light|off: fade pixels closer to the set than\n"
@@ -693,6 +711,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--y")) cy = arg_double(a, ARG);
         else if (!strcmp(a, "--width")) width = arg_double(a, ARG);
         else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        else if (!strcmp(a, "--iter-double")) iter_lv = arg_double(a, ARG);
         else if (!strcmp(a, "--zoom")) zoom_pct = arg_double(a, ARG);
         else if (!strcmp(a, "--double")) prec = PREC_DOUBLE;
         else if (!strcmp(a, "--float")) prec = PREC_FLOAT;
@@ -717,6 +736,7 @@ int main(int argc, char **argv)
     }
     if (!(zoom_pct > 0 && zoom_pct < 100)) { fprintf(stderr, "--zoom must be between 0 and 100\n"); return 1; }
     if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
+    if (!(iter_lv >= 0 && iter_lv < 1e6)) { fprintf(stderr, "--iter-double must be >= 0\n"); return 1; }
     if (width < 0) { fprintf(stderr, "--width must be > 0\n"); return 1; }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
@@ -818,7 +838,7 @@ int main(int argc, char **argv)
                                  .shade = pub_shade, .de_px = pub_de_px };
                     char name[256];
                     snprintf(name, sizeof name, "mandel%+.17g%+.17g_w%.6g_i%d.png",
-                             pj.v.xl + pj.v.d * W / 2, pj.v.yt - pj.v.d * H / 2, pj.v.d * W, pj.maxit);
+                             pj.v.xl + pj.v.d * W / 2, pj.v.yt - pj.v.d * H / 2, pj.v.d * W, iter_at(pj.maxit, pj.v));
                     save_png(name, pix, W, H);
                     SDL_UnlockMutex(mtx);
                     print_cmd(&pj);
@@ -1002,7 +1022,7 @@ int main(int argc, char **argv)
             snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s  shade=%s  "
                      "history %d/%d levels %.0f MB  %s",
                      job.v.xl + job.v.d * W / 2, job.v.yt - job.v.d * H / 2, job.v.d * W,
-                     home.d / job.v.d, job.maxit, precname[job.prec],
+                     home.d / job.v.d, iter_at(job.maxit, job.v), precname[job.prec],
                      job.prec == PREC_FLOAT ? "n/a" : shadename[job.shade],
                      nk_done, nk, hist_bytes / 1048576.0, busy ? "rendering..." : "");
             if (!busy) snprintf(t + strlen(t), sizeof t - strlen(t), "%.2fs", last_time);

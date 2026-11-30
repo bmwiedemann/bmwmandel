@@ -21,7 +21,7 @@ Other options also modify a preset wherever they appear. The binaries are built 
 | mouse wheel up | zoom in by `--zoom` % per notch (default 20) around the pointer |
 | mouse wheel down | zoom out back along the zoom history (independent of the pointer); past its start, around the pointer |
 | left drag | pan (starts a new zoom history) |
-| `+` / `-` | double / halve max iterations (default `--iter 1000`) |
+| `+` / `-` | double / halve the base iteration count (default `--iter 1000`) |
 | `1` `2` `3` | precision: double (AVX-512, the default) / float / x87 |
 | `c` | shading near the set: cycles light (default) → off (original colours) → dark |
 | `[` / `]` | shading distance threshold ÷/× 1.5 (default `--de-px 1`) |
@@ -29,6 +29,12 @@ Other options also modify a preset wherever they appear. The binaries are built 
 | `p` | print the matching `mandel` command for a hi-res render of this view |
 | `s` | save the screen as PNG (centre and width in the filename), also prints the command |
 | `Esc` / `q` | quit |
+
+The iteration depth follows the zoom. `--iter` applies at the home view, and the count
+doubles every 7 zoom levels deeper (`--iter-double L`, 0 = fixed), changing continuously
+and capped at 65534. So 1000 at home reaches the cap after about 42 levels, just before the precision limit of double
+(about 44 levels), and zooming out lowers it the same way. Each keyframe is rendered with
+the depth of its own level. The title, `p` and `s` show the actual count.
 
 The imaginary axis points up, so add `--flip` when rendering the same view with `mandel`;
 the printed command already includes it.
