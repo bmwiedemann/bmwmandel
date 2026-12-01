@@ -66,6 +66,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -738,6 +739,14 @@ int main(int argc, char **argv)
     if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
     if (!(iter_lv >= 0 && iter_lv < 1e6)) { fprintf(stderr, "--iter-double must be >= 0\n"); return 1; }
     if (width < 0) { fprintf(stderr, "--width must be > 0\n"); return 1; }
+    {
+        /* started from the Finder (Mandel.app) the working directory is "/",
+           where `s` cannot save: use the Pictures folder there */
+        char cwd[2];
+        const char *pic;
+        if (getcwd(cwd, sizeof cwd) && (pic = SDL_GetUserFolder(SDL_FOLDER_PICTURES)) && chdir(pic) == 0)
+            fprintf(stderr, "saving PNGs to %s\n", pic);
+    }
 
     simd_level(); /* detect the CPU once, before the render thread starts */
     if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "SDL_Init: %s\n", SDL_GetError()); return 1; }
