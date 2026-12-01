@@ -36,6 +36,20 @@
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #define MANDEL_X86 1
 #include <immintrin.h>
+#define TGT_AVX2   __attribute__((target("avx2,fma")))
+#define TGT_AVX512 __attribute__((target("avx512f,avx512vl,avx512dq,avx2,fma")))
+/* On 64-bit ARM (Apple M1 and later, Raspberry Pi 3/4/5 with a 64-bit OS)
+   Advanced SIMD ("NEON", 2 doubles / 4 floats per vector, IEEE compliant
+   with denormals) is part of the base architecture, so the NEON kernels are
+   always compiled and used.  32-bit ARM is left to the scalar code: ARMv7
+   NEON has no double vectors and flushes float denormals to zero, so it
+   could not give the same results. */
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+#define MANDEL_NEON 1
+#include <arm_neon.h>
+#endif
+
+#if defined(MANDEL_X86) || defined(MANDEL_NEON)
 /* fully unroll the loops over the independent vectors also at -O2, so their
    state stays in registers */
 #if defined(__clang__)
@@ -45,8 +59,6 @@
 #else
 #define UNROLL
 #endif
-#define TGT_AVX2   __attribute__((target("avx2,fma")))
-#define TGT_AVX512 __attribute__((target("avx512f,avx512vl,avx512dq,avx2,fma")))
 #endif
 
 #define INSIDE 0xFFFFu
@@ -345,6 +357,140 @@ TGT_AVX2 static void row_avx2_f(double x1, double d, long u0, int n, double y, i
 }
 #endif
 
+
+#ifdef MANDEL_NEON
+/* AArch64 Advanced SIMD.  The same multiplies and adds as the other kernels
+   (no FMA in the z iteration), so the escape counts are identical.  Instead
+   of blending k into the result, each lane counts the iterations it stays
+   active: a lane escaping at iteration k has been counted k times.  Lanes
+   inside the main bulbs start at INSIDE and are never active; lanes still
+   active after maxit become INSIDE at the end.  As in the AVX2 kernels,
+   escaped lanes keep iterating (masked out by act). */
+static inline uint64x2_t neon_in_main_bulbs(float64x2_t cx, double y)
+{
+    const float64x2_t y2 = vdupq_n_f64(y * y), y2q = vdupq_n_f64(0.25 * (y * y));
+    float64x2_t xq = vsubq_f64(cx, vdupq_n_f64(0.25));
+    float64x2_t q = vaddq_f64(vmulq_f64(xq, xq), y2);
+    uint64x2_t card = vcleq_f64(vmulq_f64(q, vaddq_f64(q, xq)), y2q);
+    float64x2_t xp = vaddq_f64(cx, vdupq_n_f64(1.0));
+    uint64x2_t bulb = vcleq_f64(vaddq_f64(vmulq_f64(xp, xp), y2), vdupq_n_f64(0.0625));
+    return vorrq_u64(card, bulb);
+}
+
+static inline uint64x2_t neon_not_u64(uint64x2_t a)
+{
+    return vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(a)));
+}
+
+static inline int neon_any_u64(uint64x2_t a)
+{
+    return vmaxvq_u32(vreinterpretq_u32_u64(a)) != 0;
+}
+
+/* lane coordinates x1 + (u0 + l) * d, l = 0, 1 */
+static inline float64x2_t neon_cx(double x1, double d, long u0)
+{
+    const float64x2_t lane = {0, 1};
+    return vaddq_f64(vdupq_n_f64(x1), vmulq_f64(vaddq_f64(vdupq_n_f64((double)u0), lane), vdupq_n_f64(d)));
+}
+
+/* 4 independent vectors of 2 doubles in flight to hide mul/add latency
+   (M1: 4 FP pipes, Cortex-A72: 2); must be even */
+#ifndef UN
+#define UN 4
+#endif
+#if UN % 2
+#error "UN must be even"
+#endif
+static void row_neon_d(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+{
+    const float64x2_t four = vdupq_n_f64(4.0), cy = vdupq_n_f64(y);
+    const uint64x2_t inside = vdupq_n_u64(INSIDE);
+    int i = 0;
+    for (; i + 2 * UN <= n; i += 2 * UN) {
+        float64x2_t cx[UN], zx[UN], zy[UN];
+        uint64x2_t act[UN], cnt[UN];
+        UNROLL
+        for (int j = 0; j < UN; j++) {
+            cx[j] = neon_cx(x1, d, u0 + i + 2 * j);
+            zx[j] = cx[j];
+            zy[j] = cy;
+            uint64x2_t in = use_cardioid ? neon_in_main_bulbs(cx[j], y) : vdupq_n_u64(0);
+            act[j] = neon_not_u64(in);
+            cnt[j] = vandq_u64(in, inside);
+        }
+        for (int k = 0; k < maxit; k++) {
+            uint64x2_t any = vdupq_n_u64(0);
+            UNROLL
+            for (int j = 0; j < UN; j++) {
+                float64x2_t sx = vmulq_f64(zx[j], zx[j]);
+                float64x2_t sy = vmulq_f64(zy[j], zy[j]);
+                act[j] = vandq_u64(act[j], vcleq_f64(vaddq_f64(sx, sy), four));
+                cnt[j] = vsubq_u64(cnt[j], act[j]); /* act lanes are -1 */
+                /* zy = (2*zx)*zy + cy ; zx = (sx - sy) + cx  (exactly as the Java code) */
+                zy[j] = vaddq_f64(vmulq_f64(vaddq_f64(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = vaddq_f64(vsubq_f64(sx, sy), cx[j]);
+                any = vorrq_u64(any, act[j]);
+            }
+            if (!neon_any_u64(any)) break;
+        }
+        UNROLL
+        for (int j = 0; j < UN; j += 2) {
+            uint64x2_t r0 = vbslq_u64(act[j], inside, cnt[j]);
+            uint64x2_t r1 = vbslq_u64(act[j + 1], inside, cnt[j + 1]);
+            vst1_u16(out + i + 2 * j, vmovn_u32(vcombine_u32(vmovn_u64(r0), vmovn_u64(r1))));
+        }
+    }
+    if (i < n) row_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i);
+}
+
+#ifndef UNF
+#define UNF 4
+#endif
+static void row_neon_f(double x1, double d, long u0, int n, double y, int maxit, itype *out)
+{
+    const float32x4_t four = vdupq_n_f32(4.0f), cy = vdupq_n_f32((float)y);
+    const uint32x4_t inside = vdupq_n_u32(INSIDE);
+    int i = 0;
+    for (; i + 4 * UNF <= n; i += 4 * UNF) {
+        float32x4_t cx[UNF], zx[UNF], zy[UNF];
+        uint32x4_t act[UNF], cnt[UNF];
+        UNROLL
+        for (int j = 0; j < UNF; j++) {
+            /* coordinates computed in double, then rounded to float */
+            float64x2_t c0 = neon_cx(x1, d, u0 + i + 4 * j);
+            float64x2_t c1 = neon_cx(x1, d, u0 + i + 4 * j + 2);
+            cx[j] = vcombine_f32(vcvt_f32_f64(c0), vcvt_f32_f64(c1));
+            zx[j] = cx[j];
+            zy[j] = vdupq_n_f32((float)y);
+            uint32x4_t in = vdupq_n_u32(0);
+            if (use_cardioid) /* tested in double, as in row_scalar_f */
+                in = vcombine_u32(vmovn_u64(neon_in_main_bulbs(c0, y)), vmovn_u64(neon_in_main_bulbs(c1, y)));
+            act[j] = vmvnq_u32(in);
+            cnt[j] = vandq_u32(in, inside);
+        }
+        for (int k = 0; k < maxit; k++) {
+            uint32x4_t any = vdupq_n_u32(0);
+            UNROLL
+            for (int j = 0; j < UNF; j++) {
+                float32x4_t sx = vmulq_f32(zx[j], zx[j]);
+                float32x4_t sy = vmulq_f32(zy[j], zy[j]);
+                act[j] = vandq_u32(act[j], vcleq_f32(vaddq_f32(sx, sy), four));
+                cnt[j] = vsubq_u32(cnt[j], act[j]);
+                zy[j] = vaddq_f32(vmulq_f32(vaddq_f32(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = vaddq_f32(vsubq_f32(sx, sy), cx[j]);
+                any = vorrq_u32(any, act[j]);
+            }
+            if (!vmaxvq_u32(any)) break;
+        }
+        UNROLL
+        for (int j = 0; j < UNF; j++)
+            vst1_u16(out + i + 4 * j, vmovn_u32(vbslq_u32(act[j], inside, cnt[j])));
+    }
+    if (i < n) row_scalar_f(x1, d, u0 + i, n - i, y, maxit, out + i);
+}
+#endif
+
 /* ------------------------------------------------------------------ */
 /* palette (UColor.getColorInt)                                       */
 
@@ -420,13 +566,19 @@ enum { PREC_DOUBLE, PREC_FLOAT, PREC_X87 };
 /* ------------------------------------------------------------------ */
 /* run-time SIMD selection                                            */
 
-enum { SIMD_SCALAR, SIMD_AVX2, SIMD_AVX512 };
-static const char *const simd_names[] = { "scalar", "avx2", "avx512" };
+enum { SIMD_SCALAR, SIMD_AVX2, SIMD_AVX512, SIMD_NEON, SIMD_N };
+static const char *const simd_names[] = { "scalar", "avx2", "avx512", "neon" };
 static int simd_cached = -1;
 
+/* can kernel set want run where best is the fastest one? */
+static int simd_ok(int want, int best)
+{
+    return want == SIMD_SCALAR || want == best || (want == SIMD_AVX2 && best == SIMD_AVX512);
+}
+
 /* best kernel set this CPU (and OS) supports, lowered by MANDEL_SIMD=
-   scalar|avx2|avx512 for testing.  Call once from main() before starting
-   threads; later calls just return the cached value. */
+   scalar|avx2|avx512|neon for testing.  Call once from main() before
+   starting threads; later calls just return the cached value. */
 static int simd_level(void)
 {
     if (simd_cached >= 0) return simd_cached;
@@ -438,15 +590,17 @@ static int simd_level(void)
         best = SIMD_AVX512;
     else if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
         best = SIMD_AVX2;
+#elif defined(MANDEL_NEON)
+    best = SIMD_NEON; /* mandatory on AArch64 */
 #endif
     const char *e = getenv("MANDEL_SIMD");
     if (e && *e) {
         int want = -1;
-        for (int i = 0; i <= SIMD_AVX512; i++)
+        for (int i = 0; i < SIMD_N; i++)
             if (!strcmp(e, simd_names[i])) want = i;
         if (want < 0)
-            fprintf(stderr, "MANDEL_SIMD: expected scalar, avx2 or avx512, got '%s'\n", e);
-        else if (want > best)
+            fprintf(stderr, "MANDEL_SIMD: expected scalar, avx2, avx512 or neon, got '%s'\n", e);
+        else if (!simd_ok(want, best))
             fprintf(stderr, "MANDEL_SIMD=%s: not supported here, using %s\n", e, simd_names[best]);
         else
             best = want;
@@ -459,12 +613,15 @@ static inline const char *simd_name(void) { return simd_names[simd_level()]; }
 static inline rowfn_t pick_rowfn(int prec)
 {
     if (prec == PREC_X87) return row_scalar_ld;
-#ifdef MANDEL_X86
     switch (simd_level()) {
+#ifdef MANDEL_X86
     case SIMD_AVX512: return prec == PREC_FLOAT ? row_avx512_f : row_avx512_d;
     case SIMD_AVX2:   return prec == PREC_FLOAT ? row_avx2_f : row_avx2_d;
-    }
 #endif
+#ifdef MANDEL_NEON
+    case SIMD_NEON:   return prec == PREC_FLOAT ? row_neon_f : row_neon_d;
+#endif
+    }
     return prec == PREC_FLOAT ? row_scalar_f : row_scalar_d;
 }
 
@@ -654,18 +811,92 @@ TGT_AVX2 static void row_de_avx2_d(double x1, double d, long u0, int n, double y
 }
 #endif
 
+#ifdef MANDEL_NEON
+static void row_de_neon_d(double x1, double d, long u0, int n, double y, int maxit,
+                          itype *out, uint8_t *w, double inv_thr)
+{
+    const float64x2_t four = vdupq_n_f64(4.0), cy = vdupq_n_f64(y);
+    const float64x2_t one = vdupq_n_f64(1.0), two = vdupq_n_f64(2.0);
+    const uint64x2_t inside = vdupq_n_u64(INSIDE);
+    int i = 0;
+    for (; i + 2 * UN <= n; i += 2 * UN) {
+        float64x2_t cx[UN], zx[UN], zy[UN], dx[UN], dy[UN];
+        uint64x2_t act[UN], cnt[UN];
+        /* |z|^2 and |dz|^2 at escape: written rarely, kept in memory so
+           the hot state fits in the 32 vector registers */
+        double r2[2 * UN], d2[2 * UN];
+        UNROLL
+        for (int j = 0; j < UN; j++) {
+            cx[j] = neon_cx(x1, d, u0 + i + 2 * j);
+            zx[j] = cx[j];
+            zy[j] = cy;
+            dx[j] = one;
+            dy[j] = vdupq_n_f64(0);
+            vst1q_f64(r2 + 2 * j, one);
+            vst1q_f64(d2 + 2 * j, one);
+            uint64x2_t in = use_cardioid ? neon_in_main_bulbs(cx[j], y) : vdupq_n_u64(0);
+            act[j] = neon_not_u64(in);
+            cnt[j] = vandq_u64(in, inside);
+        }
+        for (int k = 0; k < maxit; k++) {
+            uint64x2_t any = vdupq_n_u64(0);
+            UNROLL
+            for (int j = 0; j < UN; j++) {
+                float64x2_t sx = vmulq_f64(zx[j], zx[j]);
+                float64x2_t sy = vmulq_f64(zy[j], zy[j]);
+                float64x2_t s = vaddq_f64(sx, sy);
+                uint64x2_t stay = vcleq_f64(s, four);
+                uint64x2_t esc = vbicq_u64(act[j], stay);
+                if (neon_any_u64(esc)) {
+                    vst1q_f64(r2 + 2 * j, vbslq_f64(esc, s, vld1q_f64(r2 + 2 * j)));
+                    vst1q_f64(d2 + 2 * j, vbslq_f64(esc,
+                              vfmaq_f64(vmulq_f64(dy[j], dy[j]), dx[j], dx[j]), vld1q_f64(d2 + 2 * j)));
+                }
+                act[j] = vandq_u64(act[j], stay);
+                cnt[j] = vsubq_u64(cnt[j], act[j]);
+                /* derivative (not bit-critical, FMA is fine): dz = 2 z dz + 1,
+                   rounded as in the AVX kernels */
+                float64x2_t t = vfmaq_f64(vnegq_f64(vmulq_f64(zy[j], dy[j])), zx[j], dx[j]);
+                float64x2_t u = vfmaq_f64(vmulq_f64(zy[j], dx[j]), zx[j], dy[j]);
+                dx[j] = vfmaq_f64(one, two, t);
+                dy[j] = vmulq_f64(two, u);
+                /* z exactly as in row_neon_d */
+                zy[j] = vaddq_f64(vmulq_f64(vaddq_f64(zx[j], zx[j]), zy[j]), cy);
+                zx[j] = vaddq_f64(vsubq_f64(sx, sy), cx[j]);
+                any = vorrq_u64(any, act[j]);
+            }
+            if (!neon_any_u64(any)) break;
+        }
+        UNROLL
+        for (int j = 0; j < UN; j += 2) {
+            uint64x2_t r0 = vbslq_u64(act[j], inside, cnt[j]);
+            uint64x2_t r1 = vbslq_u64(act[j + 1], inside, cnt[j + 1]);
+            vst1_u16(out + i + 2 * j, vmovn_u32(vcombine_u32(vmovn_u64(r0), vmovn_u64(r1))));
+        }
+        for (int l = 0; l < 2 * UN; l++) {
+            int o = i + l;
+            w[o] = out[o] == INSIDE ? 0 : de_weight(0.5 * log(r2[l]) * sqrt(r2[l] / d2[l]) * inv_thr);
+        }
+    }
+    if (i < n) row_de_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i, w + i, inv_thr);
+}
+#endif
+
 /* distance-estimate kernel for a precision, or NULL (float: the derivative
    would overflow single precision after ~128 iterations) */
 static inline rowdefn_t pick_rowdefn(int prec)
 {
     if (prec == PREC_X87) return row_de_scalar_ld;
     if (prec == PREC_FLOAT) return NULL;
-#ifdef MANDEL_X86
     switch (simd_level()) {
+#ifdef MANDEL_X86
     case SIMD_AVX512: return row_de_avx512_d;
     case SIMD_AVX2:   return row_de_avx2_d;
-    }
 #endif
+#ifdef MANDEL_NEON
+    case SIMD_NEON:   return row_de_neon_d;
+#endif
+    }
     return row_de_scalar_d;
 }
 

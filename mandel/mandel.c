@@ -142,7 +142,7 @@ static void usage(void)
         "  --flip              put y1 at the bottom (math orientation)\n"
         "  --x87               80-bit long double scalar iteration (slow; mimics the\n"
         "                      2007 i686 build -- presets enable it)\n"
-        "  --double            IEEE double iteration, AVX-512/AVX2 (fast; default)\n"
+        "  --double            IEEE double iteration, SIMD (fast; default)\n"
         "  --float             32-bit float iteration (faster, less exact)\n"
         "  --shade M           off|dark|light: fade samples closer to the set than\n"
         "                      --de-px output pixels to black/white, using a distance\n"

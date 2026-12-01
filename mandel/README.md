@@ -16,8 +16,19 @@ plain scalar C. The fastest one the CPU supports is picked at run time, so a por
 (e.g. `make CFLAGS=-O2`, as distributions do) runs at about the speed of a `-march=native`
 one. The default `make` still uses `-O3 -march=native`. All kernels give bit-identical
 iteration counts. `mandel` prints the kernel set it uses (`double avx512`). `mandel_sdl`
-shows it in the window title. Set `MANDEL_SIMD=scalar|avx2|avx512` to choose a lower one,
+shows it in the window title. Set `MANDEL_SIMD=scalar|avx2|avx512|neon` to choose a lower one,
 for example for benchmarking.
+
+On 64-bit ARM (Apple M1 and later, Raspberry Pi 3/4/5 with a 64-bit OS) NEON kernels are
+used for double, float and the shading distance estimate: 2 doubles or 4 floats per
+vector. NEON is part of the AArch64 base architecture, so they need no detection. They
+give the same iteration counts as the scalar and x86 kernels. A 32-bit Raspberry Pi OS
+uses the scalar code, because ARMv7 NEON has no double vectors and flushes float denormals
+to zero. On ARM, `--x87` (and so the presets) has no 80-bit type. On Linux it uses slow
+128-bit software floating point, and on macOS it is plain double.
+
+On macOS: `brew install libpng libomp pkg-config` (plus `sdl3` for the viewer), then
+`make`. Without libomp the build works, but it runs on a single core.
 
 Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, generic `-O2`):
 
