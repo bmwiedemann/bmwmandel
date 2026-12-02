@@ -45,7 +45,10 @@
  *                 from the mouse row outward), drawn on top of the layers
  * When a render finishes, or is cancelled by a new target, its finished bands
  * are baked into a new layer (render-to-texture), so no work is thrown away
- * and there is never a coarser-than-before preview.
+ * and there is never a coarser-than-before preview.  The render thread also
+ * keeps the bands of the last few screen renders: when the target returns to
+ * one of those views (zooming in and back out), the render resumes or is done
+ * at once instead of starting over.
  *
  * Zoom history ("path"): zooming in records the views passed through as a
  * chain of nested views, with a keyframe at every factor 2 of zoom (integer
@@ -136,7 +139,23 @@ static view_t pub_view;
 static int pub_maxit, pub_prec, pub_shade;
 static double pub_de_px;
 static unsigned char pub_done[MAXBANDS];
-static double pub_time;           /* seconds for the finished render */
+static int pub_ndone;
+static double pub_spent;          /* seconds computed so far for these bands */
+static double pub_time;           /* seconds for the finished render, else 0 */
+
+/* earlier screen renders, finished or cancelled part way, kept by the render
+   thread (only it uses them).  When the target comes back to one of them --
+   zooming in and out again -- its bands are taken over: no work is lost, and
+   a finished one is done at once instead of being computed again. */
+#define NSHOT 4
+typedef struct {
+    uint32_t *pix;       /* W*H, NULL until first used */
+    int valid; unsigned age;
+    view_t v; int maxit, prec, shade; double de_px;
+    unsigned char done[MAXBANDS]; int ndone; double spent;
+} shot_t;
+static shot_t shots[NSHOT];
+static unsigned shot_age;
 
 /* path nodes (zoom history).  The list and the image fields are modified
    under mtx; the render thread looks nodes up by id under mtx only. */
@@ -190,6 +209,56 @@ static void build_palette(int maxit)
     pal_maxit = maxit;
 }
 
+/* do two views differ by less than 1/20 pixel anywhere on screen? */
+static int views_close(view_t s, view_t t)
+{
+    double eps = 0.05 * t.d;
+    return fabs(s.xl - t.xl) < eps && fabs(s.yt - t.yt) < eps && fabs(s.d - t.d) * (W + H) < eps;
+}
+
+/* render thread, mtx held: a new screen job replaces the published render.
+   That one goes to a shot (if it has any bands); the new job starts from a
+   shot or complete keyframe of (practically) the same view, if there is one. */
+static void start_screen_job(const job_t *j, int gen)
+{
+    if (pub_gen >= 0 && pub_ndone > 0) {
+        int k = 0;
+        for (int i = 1; i < NSHOT; i++)
+            if (!shots[k].valid ? 0 : !shots[i].valid || shots[i].age < shots[k].age) k = i;
+        shot_t *o = &shots[k];
+        if (!o->pix) o->pix = xmalloc(sizeof(uint32_t) * W * H);
+        uint32_t *t = o->pix; o->pix = pix; pix = t;
+        o->valid = 1; o->age = ++shot_age;
+        o->v = pub_view; o->maxit = pub_maxit; o->prec = pub_prec; o->shade = pub_shade; o->de_px = pub_de_px;
+        memcpy(o->done, pub_done, sizeof pub_done); o->ndone = pub_ndone; o->spent = pub_spent;
+    }
+    pub_gen = gen; pub_view = j->v; pub_time = 0; pub_spent = 0; pub_ndone = 0;
+    pub_maxit = j->maxit; pub_prec = j->prec; pub_shade = j->shade; pub_de_px = j->de_px;
+    memset(pub_done, 0, sizeof pub_done);
+    for (int i = 0; i < NSHOT; i++) {
+        shot_t *o = &shots[i];
+        if (!o->valid || !views_close(o->v, j->v) ||
+            !same_look(o->maxit, o->prec, o->shade, o->de_px, j->maxit, j->prec, j->shade, j->de_px)) continue;
+        uint32_t *t = o->pix; o->pix = pix; pix = t;
+        o->valid = 0;
+        pub_view = o->v; /* the bands belong to exactly this view */
+        memcpy(pub_done, o->done, sizeof pub_done); pub_ndone = o->ndone; pub_spent = o->spent;
+        break;
+    }
+    if (pub_ndone < NB) {
+        for (int i = 0; i < nnodes; i++) {
+            node_t *n = nodes[i];
+            if (!n->complete || !node_params_match(n, j) || !views_close(n->v, j->v)) continue;
+            for (long p = 0; p < (long)W * H; p++)
+                pix[p] = 0xFF000000u | (uint32_t)n->img[3 * p] << 16 | (uint32_t)n->img[3 * p + 1] << 8 | n->img[3 * p + 2];
+            pub_view = n->v;
+            memset(pub_done, 1, NB); pub_ndone = NB; pub_spent = 0;
+            break;
+        }
+    }
+    if (pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
+}
+
 static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slow renders */
 
 static int render_thread(void *arg)
@@ -209,11 +278,7 @@ static int render_thread(void *arg)
         job_t job = req;
         int gen = last = taken_gen = req_gen;
         const int bg = job.bg_node;
-        if (!bg) {
-            pub_gen = gen; pub_view = job.v; pub_time = 0;
-            pub_maxit = job.maxit; pub_prec = job.prec; pub_shade = job.shade; pub_de_px = job.de_px;
-            memset(pub_done, 0, sizeof pub_done);
-        }
+        if (!bg) start_screen_job(&job, gen);
         SDL_UnlockMutex(mtx);
 
         Uint64 t0 = SDL_GetPerformanceCounter();
@@ -228,11 +293,13 @@ static int render_thread(void *arg)
         int fb = job.focus_row / BAND;
         if (fb < 0) fb = 0;
         if (fb >= NB) fb = NB - 1;
+        const double spent0 = pub_spent; /* screen job: time of the bands taken over */
         for (int k = 0, done = 0; done < NB; k++) {
             int b = (k & 1) ? fb + (k + 1) / 2 : fb - k / 2;
             if (b < 0 || b >= NB) { if (k > 2 * NB) break; continue; }
             done++;
             int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND;
+            if (!bg && pub_done[b]) continue; /* taken over from an earlier render */
             if (bg) { /* keyframe: skip bands rendered earlier (resumed job) */
                 SDL_LockMutex(mtx);
                 node_t *nd = find_node(bg);
@@ -279,8 +346,8 @@ static int render_thread(void *arg)
             }
             memcpy(pix + (long)y0 * W, band, sizeof(uint32_t) * W * nb);
             pub_done[b] = 1;
-            if (done == NB)
-                pub_time = (double)(SDL_GetPerformanceCounter() - t0) / SDL_GetPerformanceFrequency();
+            pub_spent = spent0 + (double)(SDL_GetPerformanceCounter() - t0) / SDL_GetPerformanceFrequency();
+            if (++pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
             SDL_UnlockMutex(mtx);
         }
     }
@@ -374,7 +441,8 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
     }
     free(pix);
     pix = xcalloc((size_t)W * H, sizeof(uint32_t));
-    pub_gen = -1;
+    for (int i = 0; i < NSHOT; i++) { free(shots[i].pix); shots[i].pix = NULL; shots[i].valid = 0; }
+    pub_gen = -1; pub_ndone = 0;
     cur_gen_tex = -1; cur_nup = 0; cur_baked = 1;
     memset(cur_up, 0, sizeof cur_up);
     th = SDL_CreateThread(render_thread, "render", NULL);
@@ -388,10 +456,31 @@ static SDL_FRect place(view_t s, view_t v)
     return r;
 }
 
+/* draw texels [sx0,sx1) x [sy0,sy1) of a W x H image of view s into view v,
+   clipped to the W x H target.  Without the clipping, a coarse image under a
+   deep zoom (magnified 2^20 times and more) would be a quad about 10^9 pixels
+   wide, which renderers do not draw reliably: it went missing in some frames,
+   leaving black holes on the screen. */
+static void blit(SDL_Renderer *ren, SDL_Texture *t, view_t s, view_t v,
+                 double sx0, double sy0, double sx1, double sy1)
+{
+    double k = s.d / v.d, ox = (s.xl - v.xl) / v.d, oy = (v.yt - s.yt) / v.d;
+    double x0 = fmax(ox + sx0 * k, 0), x1 = fmin(ox + sx1 * k, W);
+    double y0 = fmax(oy + sy0 * k, 0), y1 = fmin(oy + sy1 * k, H);
+    if (!(x0 < x1 && y0 < y1)) return;
+    double u0 = (x0 - ox) / k, u1 = (x1 - ox) / k, w0 = (y0 - oy) / k, w1 = (y1 - oy) / k;
+    /* keep the source rectangle representable as floats: a sliver of one
+       texel is all that is visible at such magnifications anyway */
+    const double MINS = 1.0 / 256;
+    if (u1 - u0 < MINS) { double c = fmin(fmax((u0 + u1) / 2, sx0 + MINS / 2), sx1 - MINS / 2); u0 = c - MINS / 2; u1 = c + MINS / 2; }
+    if (w1 - w0 < MINS) { double c = fmin(fmax((w0 + w1) / 2, sy0 + MINS / 2), sy1 - MINS / 2); w0 = c - MINS / 2; w1 = c + MINS / 2; }
+    SDL_FRect src = { (float)u0, (float)w0, (float)(u1 - u0), (float)(w1 - w0) };
+    SDL_FRect dst = { (float)x0, (float)y0, (float)(x1 - x0), (float)(y1 - y0) };
+    SDL_RenderTexture(ren, t, &src, &dst);
+}
+
 static void draw_bands(SDL_Renderer *ren, view_t v)
 {
-    SDL_FRect p = place(cur_view, v);
-    float k = p.w / W;
     for (int b = 0; b < NB; b++) {
         if (!cur_up[b]) continue;
         /* merge runs of consecutive bands into one draw */
@@ -400,10 +489,8 @@ static void draw_bands(SDL_Renderer *ren, view_t v)
         int y0 = b * BAND, y1 = (e + 1) * BAND < H ? (e + 1) * BAND : H;
         /* linear filtering would blend in the (stale) row next to a run of
            bands: inset such edges by half a texel */
-        float t0 = y0 > 0 ? y0 + 0.5f : 0, t1 = y1 < H ? y1 - 0.5f : (float)H;
-        SDL_FRect src = { 0, t0, (float)W, t1 - t0 };
-        SDL_FRect dst = { p.x, p.y + t0 * k, p.w, (t1 - t0) * k };
-        SDL_RenderTexture(ren, cur, &src, &dst);
+        double t0 = y0 > 0 ? y0 + 0.5 : 0, t1 = y1 < H ? y1 - 0.5 : H;
+        blit(ren, cur, cur_view, v, 0, t0, W, t1);
         b = e;
     }
 }
@@ -430,11 +517,8 @@ static void draw_layers(SDL_Renderer *ren, view_t v, const job_t *j, int sel)
     for (int a = 0; a < n; a++) /* sort by age, oldest first */
         for (int b = a + 1; b < n; b++)
             if (layers[idx[b]].age < layers[idx[a]].age) { int t = idx[a]; idx[a] = idx[b]; idx[b] = t; }
-    for (int k = 0; k < n; k++) {
-        SDL_FRect r = place(layers[idx[k]].v, v);
-        if (r.x > W || r.y > H || r.x + r.w < 0 || r.y + r.h < 0) continue;
-        SDL_RenderTexture(ren, layers[idx[k]].t, NULL, &r);
-    }
+    for (int k = 0; k < n; k++)
+        blit(ren, layers[idx[k]].t, layers[idx[k]].v, v, 0, 0, W, H);
 }
 
 /* turn the uploaded bands of cur into a new layer for cur_view; missing bands
@@ -477,13 +561,6 @@ static view_t glide(view_t s, view_t t, double a)
     r.xl = s.xl + px * (s.d - r.d);
     r.yt = s.yt - py * (s.d - r.d);
     return r;
-}
-
-static int views_close(view_t s, view_t t)
-{
-    /* less than 1/20 pixel anywhere on screen */
-    double eps = 0.05 * t.d;
-    return fabs(s.xl - t.xl) < eps && fabs(s.yt - t.yt) < eps && fabs(s.d - t.d) * (W + H) < eps;
 }
 
 /* ---- zoom history (path) ---- */
@@ -539,11 +616,13 @@ static view_t path_view(double sl)
 static void path_extend_fwd(view_t va, double sa, view_t vb)
 {
     double sb = s_of(vb);
-    /* drop everything beyond the current position (zooming in elsewhere), and
-       the previous tip vertex if we are standing on it: it is superseded */
+    /* drop everything beyond the current position (zooming in elsewhere).  A
+       vertex we are standing on stays: zooming back out then passes through
+       exactly that view again, whose render is kept (see start_screen_job).
+       Only with very small zoom steps would that fill the node list. */
     int k = nnodes;
     while (k > 0 && nodes[k - 1]->s > sa + 1e-12) k--;
-    if (k > 1 && !nodes[k - 1]->need && fabs(nodes[k - 1]->s - sa) <= 1e-12) k--;
+    if (k > 1 && !nodes[k - 1]->need && fabs(nodes[k - 1]->s - sa) <= 1e-12 && nnodes > MAXNODES / 2) k--;
     path_remove_from(k);
     /* keyframes at every integer level crossed, then the new tip.  Start above
        the last remaining node: the position may sit a hair below a level that
@@ -630,7 +709,7 @@ static void draw_keyframes(SDL_Renderer *ren, view_t v, const job_t *j)
             tcache[t].id = n->id;
         }
         tcache[t].lru = ++tc_clock;
-        SDL_RenderTexture(ren, tcache[t].t, NULL, &r);
+        blit(ren, tcache[t].t, n->v, v, 0, 0, W, H);
     }
     SDL_UnlockMutex(mtx);
 }
