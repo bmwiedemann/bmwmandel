@@ -48,7 +48,7 @@ Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, gen
 |---|---|
 | mouse wheel up | zoom in by `--zoom` % per notch (default 20) around the pointer |
 | mouse wheel down | zoom out back along the zoom history (independent of the pointer); past its start, around the pointer |
-| left drag | pan (starts a new zoom history) |
+| left drag | pan by whole pixels; the coarser zoom history is kept (shifted as little as needed), so zooming out after a pan computes only the uncovered strips |
 | `+` / `-` | double / halve the base iteration count (default `--iter 1000`) |
 | `1` `2` `3` | precision: double (SIMD, the default) / float (SIMD) / x87 |
 | `c` | shading near the set: cycles light (default) → off (original colours) → dark |

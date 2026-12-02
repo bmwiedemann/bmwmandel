@@ -22,8 +22,10 @@
  *                    pointer fixed (animated)
  *   mouse wheel down zoom out back along the zoom history (pointer ignored);
  *                    past its start, around the pointer
- *   left drag        pan (starts a new zoom history); moves by whole pixels,
- *                    so only the strip uncovered at the edge is computed
+ *   left drag        pan; moves by whole pixels, so only the strip uncovered
+ *                    at the edge is computed.  The coarser zoom history stays
+ *                    (shifted as little as needed) and fills the new strip
+ *                    with scaled-up pixels at once
  *   + / -            double / halve max iterations
  *   1 / 2 / 3        precision: double / float (both SIMD) / x87 80-bit
  *   c                shading near the set: dark / light / off (original colours)
@@ -58,8 +60,14 @@
  * as RGB in system RAM (W*H*3 bytes each, about 44 levels at most with double
  * precision).  Zooming out walks back along the path (independent of the
  * pointer), so it needs no new computation and never stretches a pixel by more
- * than 2x.  Zooming in at the pointer truncates the path beyond the current
- * position; panning, 'r' and resizing start a new path.
+ * than 2x.  Zooming in at the pointer continues the path from the current
+ * position; the deeper keyframes already rendered are shifted by whole pixels
+ * just enough to lie on the new path (none if the pointer is where it was).
+ * Panning drops the finer levels and shifts each coarser keyframe likewise,
+ * just enough to contain the next finer view.  Either way only the strip
+ * uncovered at a keyframe's edge is computed again.  'r' and resizing start a
+ * new path.  The screen shows, everywhere, the finest pixels there are for
+ * that spot: keyframes and earlier renders, scaled.
  */
 #define _GNU_SOURCE
 #include <SDL3/SDL.h>
@@ -168,8 +176,11 @@ typedef struct {
     view_t v;
     int need;            /* keyframe: an image is wanted (else just a path vertex) */
     uint8_t *img;        /* W*H*3 RGB, NULL until a render starts */
-    unsigned char *done; /* NB band flags */
+    unsigned char *done; /* NB band flags: every pixel of the band is valid */
+    uint16_t *rx;        /* per row y: valid columns [rx[2y], rx[2y+1]) (a pan
+                            shifts the image and leaves a strip invalid) */
     int ndone, complete;
+    unsigned rev;        /* bumped when img or rx change (GPU copy is stale) */
     int maxit, prec, shade; double de_px; /* parameters img is rendered with */
 } node_t;
 #define MAXNODES 512
@@ -197,6 +208,12 @@ static int same_look(int maxit1, int prec1, int shade1, double de1,
 static int node_params_match(const node_t *n, const job_t *j)
 {
     return same_look(n->maxit, n->prec, n->shade, n->de_px, j->maxit, j->prec, j->shade, j->de_px);
+}
+
+/* is keyframe job j still for node n as it is (not freed, moved or changed)? */
+static int keyframe_ok(const node_t *n, const job_t *j)
+{
+    return n && n->img && n->rx && node_params_match(n, j) && !memcmp(&n->v, &j->v, sizeof n->v);
 }
 
 static uint32_t *palette;         /* ARGB per iteration count; only the render thread */
@@ -355,22 +372,33 @@ static int render_thread(void *arg)
             done++;
             int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND;
             if (!bg && pub_done[b]) continue; /* taken over from an earlier render */
-            if (bg) { /* keyframe: skip bands rendered earlier (resumed job) */
+            /* the part of the band that is known is copied, only the rest is
+               computed (outside the columns [kx0[j],kx1[j])): screen job after
+               a pan from an earlier render, keyframe shifted by a pan or
+               resumed */
+            int kx0[BAND], kx1[BAND];
+            if (bg) {
                 SDL_LockMutex(mtx);
                 node_t *nd = find_node(bg);
-                int skip = nd && node_params_match(nd, &job) ? nd->done[b] : -1;
+                int skip = keyframe_ok(nd, &job) ? nd->done[b] : -1;
+                if (skip == 0)
+                    for (int j = 0; j < nb; j++) {
+                        int y = y0 + j;
+                        kx0[j] = nd->rx[2 * y]; kx1[j] = nd->rx[2 * y + 1];
+                        const uint8_t *q = nd->img + (size_t)y * W * 3;
+                        uint32_t *o = band + (long)j * W;
+                        for (int x = kx0[j]; x < kx1[j]; x++)
+                            o[x] = 0xFF000000u | (uint32_t)q[3 * x] << 16 | (uint32_t)q[3 * x + 1] << 8 | q[3 * x + 2];
+                    }
                 SDL_UnlockMutex(mtx);
-                if (skip < 0) break;   /* node gone or parameters changed */
+                if (skip < 0) break;   /* node gone, moved, or parameters changed */
                 if (skip) continue;
-            }
-            /* panned: the part of the band inside the old image is copied,
-               only the rest is computed (the columns [kx0[j],kx1[j])) */
-            int kx0[BAND], kx1[BAND];
-            for (int j = 0; j < nb; j++) {
-                kx0[j] = kx1[j] = 0;
-                if (!bg && src_row(y0 + j, &kx0[j], &kx1[j]))
-                    src_copy_row(band + (long)j * W, y0 + j, kx0[j], kx1[j]);
-            }
+            } else
+                for (int j = 0; j < nb; j++) {
+                    kx0[j] = kx1[j] = 0;
+                    if (src_row(y0 + j, &kx0[j], &kx1[j]))
+                        src_copy_row(band + (long)j * W, y0 + j, kx0[j], kx1[j]);
+                }
             /* rows are split into chunks so all threads stay busy (load balance) */
             const int CH = 256, nch = (W + CH - 1) / CH;
 #pragma omp parallel for schedule(dynamic, 1)
@@ -402,13 +430,18 @@ static int render_thread(void *arg)
             SDL_LockMutex(mtx);
             if (bg) {
                 node_t *nd = find_node(bg);
-                if (nd && node_params_match(nd, &job) && !nd->done[b]) {
+                /* still the same: the pixels copied above may have moved */
+                int same = keyframe_ok(nd, &job) && !nd->done[b];
+                for (int j = 0; j < nb && same; j++)
+                    same = nd->rx[2 * (y0 + j)] == kx0[j] && nd->rx[2 * (y0 + j) + 1] == kx1[j];
+                if (same) {
                     uint8_t *q = nd->img + (size_t)y0 * W * 3;
                     for (long i = 0; i < (long)W * nb; i++) {
                         uint32_t c = band[i];
                         q[3 * i] = c >> 16; q[3 * i + 1] = c >> 8; q[3 * i + 2] = c;
                     }
-                    nd->done[b] = 1;
+                    for (int j = 0; j < nb; j++) { nd->rx[2 * (y0 + j)] = 0; nd->rx[2 * (y0 + j) + 1] = W; }
+                    nd->done[b] = 1; nd->rev++;
                     if (++nd->ndone == NB) nd->complete = 1;
                 }
                 SDL_UnlockMutex(mtx);
@@ -455,8 +488,11 @@ static int cur_maxit, cur_prec, cur_shade;
 static double cur_de_px;
 /* GPU texture cache for keyframe images (only the few around the current
    zoom level are needed on screen) */
-#define NTC 6
-static struct { SDL_Texture *t; int id; unsigned lru; } tcache[NTC];
+#define NTC 8
+/* each copy keeps the view and valid columns (rx) it was uploaded with: while
+   a pan moves a keyframe every frame, a copy waiting for its re-upload is
+   still drawn, at its old place, which is right for the pixels it has */
+static struct { SDL_Texture *t; int id, complete; unsigned rev, lru; view_t v; uint16_t *rx; } tcache[NTC];
 static unsigned tc_clock;
 static unsigned char cur_up[MAXBANDS]; /* bands uploaded into cur */
 static int cur_nup;               /* number of uploaded bands */
@@ -508,6 +544,8 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
         SDL_SetTextureScaleMode(tcache[i].t, SDL_SCALEMODE_LINEAR);
         SDL_SetTextureBlendMode(tcache[i].t, SDL_BLENDMODE_NONE);
         tcache[i].id = 0;
+        free(tcache[i].rx);
+        tcache[i].rx = xcalloc(2 * (size_t)H, sizeof(uint16_t));
     }
     free(pix);
     pix = xcalloc((size_t)W * H, sizeof(uint32_t));
@@ -516,14 +554,6 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
     cur_gen_tex = -1; cur_nup = 0; cur_baked = 1;
     memset(cur_up, 0, sizeof cur_up);
     th = SDL_CreateThread(render_thread, "render", NULL);
-}
-
-/* where a W x H image of view s lands in view v */
-static SDL_FRect place(view_t s, view_t v)
-{
-    double k = s.d / v.d;
-    SDL_FRect r = { (float)((s.xl - v.xl) / v.d), (float)((v.yt - s.yt) / v.d), (float)(W * k), (float)(H * k) };
-    return r;
 }
 
 /* draw texels [sx0,sx1) x [sy0,sy1) of a W x H image of view s into view v,
@@ -566,8 +596,11 @@ static void draw_bands(SDL_Renderer *ren, view_t v)
 }
 
 /* draw a selection of the layers into view v, oldest first, so the newest --
-   closest to the target view -- is on top.  Uncovered parts of a layer are
-   transparent and let older layers show.
+   closest to the target view -- is on top; magnified layers instead coarse to
+   fine, so a finer layer is never hidden under one magnified more (zooming
+   out and in again quickly leaves the coarser layer newer: at deep zoom its
+   pixels are blocks of flat colour, white near the set with light shading).
+   Uncovered parts of a layer are transparent and let the ones below show.
      LS_STALE      layers computed with other parameters (only better than nothing)
      LS_STRETCHED  matching layers that would be magnified more than 2x
      LS_SHARP      matching layers magnified at most 2x
@@ -584,9 +617,12 @@ static void draw_layers(SDL_Renderer *ren, view_t v, const job_t *j, int sel)
         if (sel == LS_STALE ? !match : !match ? 0 : sel == LS_MATCHING ? 1 : sel == LS_STRETCHED ? stretched : !stretched)
             idx[n++] = i;
     }
-    for (int a = 0; a < n; a++) /* sort by age, oldest first */
-        for (int b = a + 1; b < n; b++)
-            if (layers[idx[b]].age < layers[idx[a]].age) { int t = idx[a]; idx[a] = idx[b]; idx[b] = t; }
+    for (int a = 0; a < n; a++) /* sort by age, oldest first (or coarse to fine) */
+        for (int b = a + 1; b < n; b++) {
+            const layer_t *A = &layers[idx[a]], *B = &layers[idx[b]];
+            int before = sel == LS_STRETCHED && A->v.d != B->v.d ? B->v.d > A->v.d : B->age < A->age;
+            if (before) { int t = idx[a]; idx[a] = idx[b]; idx[b] = t; }
+        }
     for (int k = 0; k < n; k++)
         blit(ren, layers[idx[k]].t, layers[idx[k]].v, v, 0, 0, W, H);
 }
@@ -645,7 +681,71 @@ static node_t *node_new(double sl, view_t v, int need)
 static void node_free(node_t *n)
 {
     if (n->img) hist_bytes -= (size_t)W * H * 3;
-    free(n->img); free(n->done); free(n);
+    free(n->img); free(n->done); free(n->rx); free(n);
+}
+
+/* allocate a keyframe's image (contents invalid); 0 if out of memory */
+static int node_alloc(node_t *n)
+{
+    if (!n->img) { if (!(n->img = malloc((size_t)W * H * 3))) return 0; hist_bytes += (size_t)W * H * 3; }
+    if (!n->done && !(n->done = calloc(NB, 1))) return 0;
+    if (!n->rx && !(n->rx = calloc(2 * (size_t)H, sizeof(uint16_t)))) return 0;
+    return 1;
+}
+
+/* mark all of a keyframe's pixels valid or invalid (mtx held) */
+static void node_set_valid(node_t *n, int all)
+{
+    for (int y = 0; y < H; y++) { n->rx[2 * y] = 0; n->rx[2 * y + 1] = all ? W : 0; }
+    memset(n->done, all, NB); n->ndone = all ? NB : 0; n->complete = all;
+    n->rev++;
+}
+
+/* a pan moved the path: shift keyframe n by whole pixels of its own, new
+   pixel (x,y) = old (x+sx, y+sy).  The pixels still inside stay valid; only
+   the strip uncovered at the edge has to be computed again (mtx held). */
+static void node_shift(node_t *n, int sx, int sy)
+{
+    n->v.xl += sx * n->v.d; n->v.yt -= sy * n->v.d;
+    if (!n->img || !n->rx) return;
+    int ax = abs(sx), w = W - ax;
+    for (int k = 0; k < H; k++) {
+        int y = sy >= 0 ? k : H - 1 - k, ys = y + sy; /* in place: read rows not yet written */
+        int x0 = 0, x1 = 0;
+        if (ys >= 0 && ys < H && w > 0) {
+            memmove(n->img + ((size_t)y * W + (sx < 0 ? ax : 0)) * 3,
+                    n->img + ((size_t)ys * W + (sx > 0 ? ax : 0)) * 3, (size_t)w * 3);
+            x0 = n->rx[2 * ys] - sx; x1 = n->rx[2 * ys + 1] - sx;
+            if (x0 < 0) x0 = 0;
+            if (x1 > W) x1 = W;
+            if (x1 <= x0) x0 = x1 = 0;
+        }
+        n->rx[2 * y] = x0; n->rx[2 * y + 1] = x1;
+    }
+    n->ndone = 0;
+    for (int b = 0; b < NB; b++) {
+        int full = 1;
+        for (int y = b * BAND; y < (b + 1) * BAND && y < H && full; y++) full = n->rx[2 * y] == 0 && n->rx[2 * y + 1] == W;
+        n->done[b] = full; n->ndone += full;
+    }
+    n->complete = n->ndone == NB;
+    n->rev++;
+}
+
+/* the whole-pixel shift (sx,sy) of keyframe view p (new xl = xl + sx*d, new
+   yt = yt - sy*d) that is smallest in each direction and puts xl in
+   [xlo,xhi] and yt in [ylo,yhi]; 0 if no whole-pixel position fits */
+static int fit_shift(view_t p, double xlo, double xhi, double ylo, double yhi, int *sx, int *sy)
+{
+    double lox = (xlo - p.xl) / p.d, hix = (xhi - p.xl) / p.d;
+    double loy = (p.yt - yhi) / p.d, hiy = (p.yt - ylo) / p.d;
+    const double tol = 1e-6;
+    double fx = lox > tol ? ceil(lox - tol) : hix < -tol ? floor(hix + tol) : 0;
+    double fy = loy > tol ? ceil(loy - tol) : hiy < -tol ? floor(hiy + tol) : 0;
+    if (fx > hix + tol || fy > hiy + tol || fx < lox - tol || fy < loy - tol) return 0;
+    if (fabs(fx) > 65535 || fabs(fy) > 65535) return 0; /* nothing left to keep anyway */
+    *sx = (int)fx; *sy = (int)fy;
+    return 1;
 }
 
 static void path_insert(node_t *n) /* keeps the list sorted by s */
@@ -672,6 +772,41 @@ static void path_reset(view_t v)   /* new path starting (and ending) at v */
     path_insert(node_new(s_of(v), v, 1));
 }
 
+/* a pan to nv: the keyframes coarser than nv stay, each moved by the fewest
+   whole pixels (of its own) that keep the next finer view inside it, so at
+   coarse levels a pan moves little or nothing and zooming out again needs
+   only the strips uncovered at the edges.  Finer nodes and vertices go. */
+static void path_pan(view_t nv)
+{
+    double sn = s_of(nv);
+    SDL_LockMutex(mtx);
+    int m = 0;
+    for (int i = 0; i < nnodes; i++) {
+        if (nodes[i]->need && nodes[i]->s < sn - 1e-9) nodes[m++] = nodes[i];
+        else node_free(nodes[i]);
+    }
+    nnodes = m;
+    view_t c = nv;   /* the next finer view, which node i must contain */
+    for (int i = m - 1; i >= 0; i--) {
+        node_t *n = nodes[i];
+        view_t p = n->v;
+        /* where p may be so that it contains c: xl in [xa, xb], yt in [ya, yb] */
+        double xa = c.xl + W * c.d - W * p.d, xb = c.xl, ya = c.yt, yb = c.yt - H * c.d + H * p.d;
+        int sx, sy;
+        if (!fit_shift(p, xa, xb, ya, yb, &sx, &sy)) {
+            /* less than a pixel of room (a start node just above c): no
+               whole-pixel position fits, place it exactly and recompute it */
+            n->v.xl = fmin(fmax(p.xl, xa), xb);
+            n->v.yt = fmin(fmax(p.yt, ya), yb);
+            if (n->rx) node_set_valid(n, 0);
+        } else if (sx != 0 || sy != 0)
+            node_shift(n, sx, sy);
+        c = n->v;
+    }
+    SDL_UnlockMutex(mtx);
+    path_insert(node_new(sn, nv, 1));
+}
+
 /* view on the path at level sl: nested zoom between neighbouring nodes */
 static view_t path_view(double sl)
 {
@@ -693,14 +828,55 @@ static void path_extend_fwd(view_t va, double sa, view_t vb)
     int k = nnodes;
     while (k > 0 && nodes[k - 1]->s > sa + 1e-12) k--;
     if (k > 1 && !nodes[k - 1]->need && fabs(nodes[k - 1]->s - sa) <= 1e-12 && nnodes > MAXNODES / 2) k--;
-    path_remove_from(k);
+    /* the keyframes beyond are not thrown away, though: zooming out and in
+       again, the pointer is hardly ever exactly where it was, and their
+       images are what was rendered there.  Each is moved by the fewest whole
+       pixels that put it on the new path, keeping all but the strip that
+       uncovers (none if the pointer is where it was) */
+    node_t *old[MAXNODES];
+    int nold = 0;
+    SDL_LockMutex(mtx);
+    for (int i = k; i < nnodes; i++) {
+        if (nodes[i]->need && nodes[i]->rx) old[nold++] = nodes[i];
+        else node_free(nodes[i]);
+    }
+    if (k < nnodes) nnodes = k;
+    SDL_UnlockMutex(mtx);
     /* keyframes at every integer level crossed, then the new tip.  Start above
        the last remaining node: the position may sit a hair below a level that
        already has its keyframe (a step of exactly n levels) */
     double from = fmax(sa, nodes[nnodes - 1]->s);
-    for (double l = floor(from + 1e-9) + 1; l <= sb + 1e-12; l++)
-        path_insert(node_new(l, glide(va, vb, (l - sa) / (sb - sa)), 1));
+    view_t P = va; /* each keyframe lies inside the one before and contains vb */
+    for (double l = floor(from + 1e-9) + 1; l <= sb + 1e-12; l++) {
+        view_t g = glide(va, vb, (l - sa) / (sb - sa));
+        node_t *n = NULL;
+        SDL_LockMutex(mtx);
+        for (int i = 0; i < nold && !n; i++) {
+            node_t *o = old[i];
+            if (!o || fabs(o->s - l) > 1e-9) continue;
+            old[i] = NULL;
+            double d = o->v.d;
+            double xlo = fmax(P.xl, vb.xl - W * (d - vb.d)), xhi = fmin(vb.xl, P.xl + W * (P.d - d));
+            double ylo = fmax(vb.yt, P.yt - H * (P.d - d)), yhi = fmin(P.yt, vb.yt + H * (d - vb.d));
+            int sx, sy;
+            if (!fit_shift(o->v, xlo, xhi, ylo, yhi, &sx, &sy) || abs(sx) >= W || abs(sy) >= H) {
+                node_free(o); continue; /* nothing to keep */
+            }
+            if (sx != 0 || sy != 0) node_shift(o, sx, sy);
+            n = o;
+        }
+        SDL_UnlockMutex(mtx);
+        if (!n) n = node_new(l, g, 1);
+        P = n->v;
+        path_insert(n);
+    }
     if (sb > nodes[nnodes - 1]->s + 1e-9) path_insert(node_new(sb, vb, 0));
+    /* deeper ones stay too, as after zooming out: the next steps in fit them */
+    for (int i = 0; i < nold; i++) {
+        if (!old[i]) continue;
+        if (old[i]->s > sb + 1e-9) path_insert(old[i]);
+        else { SDL_LockMutex(mtx); node_free(old[i]); SDL_UnlockMutex(mtx); }
+    }
 }
 
 /* zooming out beyond the start of the path to vn (which contains the start) */
@@ -719,12 +895,6 @@ static void path_extend_back(view_t vn)
     for (double l = ceil(sn + 1e-12); l < s0 - 1e-12; l++)
         path_insert(node_new(l, glide(vn, v0, (l - sn) / (s0 - sn)), 1));
     path_insert(node_new(sn, vn, 1));
-}
-
-/* a keyframe image is about to be replaced: drop its GPU copy */
-static void tc_forget(int id)
-{
-    for (int i = 0; i < NTC; i++) if (tcache[i].id == id) tcache[i].id = 0;
 }
 
 /* restrict v to lie inside outer (keeps the path nested) */
@@ -752,34 +922,88 @@ static node_t *next_keyframe(double s_tgt, const job_t *j)
     return best;
 }
 
-/* draw the keyframes relevant for view v: the finest complete one that still
-   covers it (magnified <= 2x) and up to two finer levels on top */
+/* draw the keyframes relevant for view v.  They are picked fine to coarse,
+   from two levels finer than the view on, each one only if it fills part of
+   the screen the finer ones leave open, until the screen is covered; then
+   drawn coarse to fine.  So every part of the screen shows the finest pixels
+   there are for it: after a pan the uncovered strip shows the coarser
+   keyframes' scaled-up pixels (they moved less than the screen: a pan of N
+   pixels is N/2^k at k levels up), and parts a keyframe has not rendered yet
+   (fast zooming leaves partial ones) come from further up the stack. */
+#define CGX 48
+#define CGY 27
 static void draw_keyframes(SDL_Renderer *ren, view_t v, const job_t *j)
 {
     double sd = s_of(v);
     int uploads = 2; /* per frame, to keep frames short */
+    unsigned char cov[CGY][CGX] = { { 0 } }; /* screen cells wholly covered */
+    int left = CGX * CGY, pick[NTC], np = 0;
+    unsigned char picked[NTC] = { 0 }; /* copies to be drawn: not to be replaced */
+    const double cw = (double)W / CGX, ch = (double)H / CGY;
     SDL_LockMutex(mtx);
-    int i0 = 0;
-    for (int i = 0; i < nnodes; i++)
-        if (nodes[i]->s <= sd + 1e-9 && nodes[i]->complete && node_params_match(nodes[i], j)) i0 = i;
-    for (int i = i0; i < nnodes && nodes[i]->s <= sd + 2; i++) {
+    for (int i = nnodes - 1; i >= 0 && left > 0; i--) {
         node_t *n = nodes[i];
-        if (!n->complete || !node_params_match(n, j)) continue;
-        SDL_FRect r = place(n->v, v);
-        if (r.x > W || r.y > H || r.x + r.w < 0 || r.y + r.h < 0 || r.w < 2) continue;
+        if (n->s > sd + 2 || !n->rx || !node_params_match(n, j)) continue;
         int t = -1, lru = 0;
         for (int k = 0; k < NTC; k++) {
             if (tcache[k].id == n->id) { t = k; break; }
-            if (tcache[k].lru < tcache[lru].lru) lru = k;
+            if (picked[k]) continue;
+            if (picked[lru] || tcache[k].lru < tcache[lru].lru) lru = k;
         }
-        if (t < 0) {
-            if (!uploads--) continue;
-            t = lru;
-            SDL_UpdateTexture(tcache[t].t, NULL, n->img, W * 3);
-            tcache[t].id = n->id;
+        if ((t < 0 || tcache[t].rev != n->rev) && uploads > 0) {
+            int any = n->ndone > 0;
+            for (int y = 0; y < H && !any; y++) any = n->rx[2 * y + 1] > n->rx[2 * y];
+            if (any) {
+                uploads--;
+                if (t < 0) t = lru;
+                SDL_UpdateTexture(tcache[t].t, NULL, n->img, W * 3);
+                tcache[t].id = n->id; tcache[t].rev = n->rev; tcache[t].v = n->v;
+                tcache[t].complete = n->complete;
+                memcpy(tcache[t].rx, n->rx, 2 * (size_t)H * sizeof(uint16_t));
+            }
         }
+        if (t < 0) continue; /* no copy yet (next frame): coarser ones cover meanwhile */
         tcache[t].lru = ++tc_clock;
-        blit(ren, tcache[t].t, n->v, v, 0, 0, W, H);
+        /* which open cells does the copy touch, which does it fill? */
+        const view_t tv = tcache[t].v;
+        const uint16_t *rx = tcache[t].rx;
+        double k = tv.d / v.d, ox = (tv.xl - v.xl) / v.d, oy = (v.yt - tv.yt) / v.d;
+        int adds = 0;
+        for (int y = 0; y < H;) {
+            int x0 = rx[2 * y], x1 = rx[2 * y + 1], e = y + 1;
+            while (e < H && rx[2 * e] == x0 && rx[2 * e + 1] == x1) e++;
+            double X0 = fmax(ox + x0 * k, 0), X1 = fmin(ox + x1 * k, W);
+            double Y0 = fmax(oy + y * k, 0), Y1 = fmin(oy + e * k, H);
+            y = e;
+            if (!(x1 > x0 && X0 < X1 && Y0 < Y1)) continue;
+            int ca = (int)(X0 / cw), cb = (int)ceil(X1 / cw), ra = (int)(Y0 / ch), rb = (int)ceil(Y1 / ch);
+            for (int r = ra; r < rb && r < CGY; r++)
+                for (int c = ca; c < cb && c < CGX; c++) {
+                    if (cov[r][c]) continue;
+                    adds = 1;
+                    if (c * cw >= X0 && (c + 1) * cw <= X1 && r * ch >= Y0 && (r + 1) * ch <= Y1) {
+                        cov[r][c] = 1; left--;
+                    }
+                }
+        }
+        if (adds) { pick[np++] = t; picked[t] = 1; }
+        if (np == NTC) break; /* every copy in use: a further upload would replace one */
+    }
+    while (np > 0) {
+        int t = pick[--np];
+        const view_t tv = tcache[t].v;
+        if (tcache[t].complete) { blit(ren, tcache[t].t, tv, v, 0, 0, W, H); continue; }
+        /* runs of rows with the same valid columns; inset by half a texel where
+           invalid texels are next to them (linear filtering) */
+        const uint16_t *rx = tcache[t].rx;
+        for (int y = 0; y < H;) {
+            int x0 = rx[2 * y], x1 = rx[2 * y + 1], e = y + 1;
+            while (e < H && rx[2 * e] == x0 && rx[2 * e + 1] == x1) e++;
+            if (x1 > x0)
+                blit(ren, tcache[t].t, tv, v, x0 > 0 ? x0 + 0.5 : 0, y > 0 ? y + 0.5 : 0,
+                     x1 < W ? x1 - 0.5 : W, e < H ? e - 0.5 : H);
+            y = e;
+        }
     }
     SDL_UnlockMutex(mtx);
 }
@@ -1095,7 +1319,7 @@ int main(int argc, char **argv)
                 job.v.yt = cur_view.yt + round((job.v.yt - cur_view.yt) / job.v.d) * job.v.d;
             }
             pan_last = job.v; pan_valid = 1;
-            path_reset(job.v); s_tgt = s_of(job.v); /* a pan starts a new path */
+            path_pan(job.v); s_tgt = s_of(job.v); /* keeps the coarser keyframes */
         }
         if (changed) {
             job.focus_row = (int)mouse_y;
@@ -1139,29 +1363,22 @@ int main(int argc, char **argv)
                 node_t *n = nodes[i];
                 if (!n->need || (n->complete && node_params_match(n, &job))) continue;
                 if (memcmp(&n->v, &pub_view, sizeof(view_t)) != 0) continue;
-                if (!n->img) { n->img = malloc((size_t)W * H * 3); if (!n->img) break; hist_bytes += (size_t)W * H * 3; }
-                if (!n->done && !(n->done = calloc(NB, 1))) break;
-                tc_forget(n->id);
+                if (!node_alloc(n)) break;
                 for (long p = 0; p < (long)W * H; p++) {
                     uint32_t c = pix[p];
                     n->img[3 * p] = c >> 16; n->img[3 * p + 1] = c >> 8; n->img[3 * p + 2] = c;
                 }
-                memset(n->done, 1, NB); n->ndone = NB; n->complete = 1;
+                node_set_valid(n, 1);
                 n->maxit = pub_maxit; n->prec = pub_prec; n->shade = pub_shade; n->de_px = pub_de_px;
             }
         }
         /* render thread idle: fill the next missing keyframe in the background */
         node_t *bgn = (thread_idle && taken_gen == req_gen) ? next_keyframe(s_tgt, &job) : NULL;
         if (bgn) {
-            if (!bgn->img) {
-                bgn->img = malloc((size_t)W * H * 3);
-                if (bgn->img) hist_bytes += (size_t)W * H * 3;
-            }
-            if (!bgn->done) bgn->done = calloc(NB, 1);
-            if (!bgn->img || !bgn->done) { bgn->need = 0; bgn = NULL; }
-            else if (!node_params_match(bgn, &job)) {
-                tc_forget(bgn->id);
-                memset(bgn->done, 0, NB); bgn->ndone = 0; bgn->complete = 0;
+            int fresh = !bgn->rx;
+            if (!node_alloc(bgn)) { bgn->need = 0; bgn = NULL; }
+            else if (fresh || !node_params_match(bgn, &job)) {
+                node_set_valid(bgn, 0);
                 bgn->maxit = job.maxit; bgn->prec = job.prec; bgn->shade = job.shade; bgn->de_px = job.de_px;
             }
         }
@@ -1212,7 +1429,7 @@ int main(int argc, char **argv)
 
     stop_thread();
     path_remove_from(0);
-    for (int i = 0; i < NTC; i++) SDL_DestroyTexture(tcache[i].t);
+    for (int i = 0; i < NTC; i++) { SDL_DestroyTexture(tcache[i].t); free(tcache[i].rx); }
     SDL_DestroyTexture(cur);
     for (int i = 0; i < NL; i++) SDL_DestroyTexture(layers[i].t);
     SDL_DestroyRenderer(ren);
