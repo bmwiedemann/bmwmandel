@@ -22,7 +22,8 @@
  *                    pointer fixed (animated)
  *   mouse wheel down zoom out back along the zoom history (pointer ignored);
  *                    past its start, around the pointer
- *   left drag        pan (starts a new zoom history)
+ *   left drag        pan (starts a new zoom history); moves by whole pixels,
+ *                    so only the strip uncovered at the edge is computed
  *   + / -            double / halve max iterations
  *   1 / 2 / 3        precision: double / float (both SIMD) / x87 80-bit
  *   c                shading near the set: dark / light / off (original colours)
@@ -156,6 +157,8 @@ typedef struct {
 } shot_t;
 static shot_t shots[NSHOT];
 static unsigned shot_age;
+static int src_shot = -1;         /* shot the current screen job copies from, shifted */
+static int src_ox, src_oy;        /* by this many pixels: new (x,y) = shot (x+ox, y+oy) */
 
 /* path nodes (zoom history).  The list and the image fields are modified
    under mtx; the render thread looks nodes up by id under mtx only. */
@@ -222,9 +225,13 @@ static int views_close(view_t s, view_t t)
 static void start_screen_job(const job_t *j, int gen)
 {
     if (pub_gen >= 0 && pub_ndone > 0) {
+        /* replace a free slot, else the least complete (then oldest) one: a
+           drag cancels many renders after a few bands, and those must not
+           push out the finished render they are shifted copies of */
         int k = 0;
         for (int i = 1; i < NSHOT; i++)
-            if (!shots[k].valid ? 0 : !shots[i].valid || shots[i].age < shots[k].age) k = i;
+            if (shots[k].valid && (!shots[i].valid || shots[i].ndone < shots[k].ndone ||
+                                   (shots[i].ndone == shots[k].ndone && shots[i].age < shots[k].age))) k = i;
         shot_t *o = &shots[k];
         if (!o->pix) o->pix = xmalloc(sizeof(uint32_t) * W * H);
         uint32_t *t = o->pix; o->pix = pix; pix = t;
@@ -256,7 +263,39 @@ static void start_screen_job(const job_t *j, int gen)
             break;
         }
     }
+    /* panned: an earlier render on the same pixel grid, shifted by whole
+       pixels, supplies the overlapping part (the pan snaps to that grid) */
+    src_shot = -1;
+    if (pub_ndone == 0) {
+        double best = 0;
+        for (int i = 0; i < NSHOT; i++) {
+            shot_t *o = &shots[i];
+            if (!o->valid || fabs(o->v.d - j->v.d) > 1e-9 * j->v.d ||
+                !same_look(o->maxit, o->prec, o->shade, o->de_px, j->maxit, j->prec, j->shade, j->de_px)) continue;
+            double fx = (j->v.xl - o->v.xl) / j->v.d, fy = (o->v.yt - j->v.yt) / j->v.d;
+            long ox = lround(fx), oy = lround(fy);
+            if (fabs(fx - ox) > 1e-3 || fabs(fy - oy) > 1e-3 || labs(ox) >= W || labs(oy) >= H) continue;
+            double score = (double)o->ndone * (W - labs(ox)) * (H - labs(oy));
+            if (score > best) { best = score; src_shot = i; src_ox = (int)ox; src_oy = (int)oy; }
+        }
+    }
     if (pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
+}
+
+/* shifted reuse (render thread): is row y of the new render in the source,
+   and which columns [*x0,*x1) of it? */
+static int src_row(int y, int *x0, int *x1)
+{
+    int ys = y + src_oy;
+    if (src_shot < 0 || ys < 0 || ys >= H || !shots[src_shot].done[ys / BAND]) return 0;
+    *x0 = src_ox < 0 ? -src_ox : 0;
+    *x1 = src_ox > 0 ? W - src_ox : W;
+    return 1;
+}
+
+static void src_copy_row(uint32_t *dst, int y, int x0, int x1)
+{
+    memcpy(dst + x0, shots[src_shot].pix + (long)(y + src_oy) * W + x0 + src_ox, sizeof(uint32_t) * (x1 - x0));
 }
 
 static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slow renders */
@@ -291,9 +330,25 @@ static int render_thread(void *arg)
 
         /* band order: start at the focus band, then alternate outward */
         int fb = job.focus_row / BAND;
+        const double spent0 = pub_spent; /* screen job: time of the bands taken over */
+        if (!bg && src_shot >= 0) {
+            /* panned: bands wholly inside the old image are copied first; then
+               the work starts at the old edge and goes into the new area */
+            for (int b = 0; b < NB; b++) {
+                int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND, all = !src_ox, x0, x1;
+                for (int j = 0; j < nb && all; j++) all = src_row(y0 + j, &x0, &x1);
+                if (!all) continue;
+                SDL_LockMutex(mtx);
+                for (int j = 0; j < nb; j++) src_copy_row(pix + (long)(y0 + j) * W, y0 + j, 0, W);
+                pub_done[b] = 1;
+                if (++pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
+                SDL_UnlockMutex(mtx);
+            }
+            if (src_oy > 0) fb = (H - src_oy) / BAND;
+            else if (src_oy < 0) fb = (-src_oy - 1) / BAND;
+        }
         if (fb < 0) fb = 0;
         if (fb >= NB) fb = NB - 1;
-        const double spent0 = pub_spent; /* screen job: time of the bands taken over */
         for (int k = 0, done = 0; done < NB; k++) {
             int b = (k & 1) ? fb + (k + 1) / 2 : fb - k / 2;
             if (b < 0 || b >= NB) { if (k > 2 * NB) break; continue; }
@@ -308,12 +363,27 @@ static int render_thread(void *arg)
                 if (skip < 0) break;   /* node gone or parameters changed */
                 if (skip) continue;
             }
+            /* panned: the part of the band inside the old image is copied,
+               only the rest is computed (the columns [kx0[j],kx1[j])) */
+            int kx0[BAND], kx1[BAND];
+            for (int j = 0; j < nb; j++) {
+                kx0[j] = kx1[j] = 0;
+                if (!bg && src_row(y0 + j, &kx0[j], &kx1[j]))
+                    src_copy_row(band + (long)j * W, y0 + j, kx0[j], kx1[j]);
+            }
             /* rows are split into chunks so all threads stay busy (load balance) */
             const int CH = 256, nch = (W + CH - 1) / CH;
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int t = 0; t < nb * nch; t++) {
+            for (int t = 0; t < 2 * nb * nch; t++) {
                 if (atomic_load_explicit(&cur_gen, memory_order_relaxed) != gen) continue;
-                int j = t / nch, x0 = (t % nch) * CH, len = W - x0 < CH ? W - x0 : CH;
+                /* each chunk in two parts: left and right of the copied columns */
+                int j = t / (2 * nch), c = t % (2 * nch), ca = (c >> 1) * CH, cb = W - ca < CH ? W : ca + CH;
+                int k0 = kx0[j], k1 = kx1[j], x0, xe;
+                if (k1 <= k0) { if (c & 1) continue; x0 = ca; xe = cb; } /* nothing copied */
+                else if (c & 1) { x0 = ca > k1 ? ca : k1; xe = cb; }
+                else { x0 = ca; xe = cb < k0 ? cb : k0; }
+                int len = xe - x0;
+                if (len <= 0) continue;
                 itype *r = it + (long)j * W + x0;
                 uint32_t *o = band + (long)j * W + x0;
                 double y = v.yt - (double)(y0 + j) * v.d;
@@ -869,6 +939,9 @@ int main(int argc, char **argv)
 
     double last_time = 0;
     int dragging = 0, running = 1, title_dirty = 1;
+    double pan_dx = 0, pan_dy = 0;   /* pan of this batch of events, complex units */
+    view_t pan_raw = home, pan_last = home; /* unsnapped pan target; job.v it gave */
+    int pan_valid = 0;
     float mouse_y = H / 2.0f;
     const char *precname[] = {"double", "float", "x87"};
     Uint64 tprev = SDL_GetPerformanceCounter();
@@ -999,7 +1072,7 @@ int main(int argc, char **argv)
                 if (dragging && (e.motion.xrel != 0 || e.motion.yrel != 0)) {
                     /* panning follows the pointer directly: shift both views */
                     double dx = e.motion.xrel * pxscale, dy = e.motion.yrel * pxscale;
-                    job.v.xl -= dx * disp.d; job.v.yt += dy * disp.d;
+                    pan_dx += dx * disp.d; pan_dy += dy * disp.d;
                     disp.xl -= dx * disp.d; disp.yt += dy * disp.d;
                     changed = panned = 1;
                 }
@@ -1007,7 +1080,23 @@ int main(int argc, char **argv)
             }
         } while (running && SDL_PollEvent(&e));
         if (!running) break;
-        if (panned) { path_reset(job.v); s_tgt = s_of(job.v); } /* a pan starts a new path */
+        if (panned) {
+            /* the target moves by whole pixels of the last render, so the new
+               render can take over the overlap and compute only the strip
+               uncovered at the edge; pan_raw keeps the exact position, so slow
+               drags still move */
+            if (!pan_valid || memcmp(&job.v, &pan_last, sizeof job.v)) pan_raw = job.v;
+            pan_raw.xl -= pan_dx; pan_raw.yt += pan_dy;
+            pan_dx = pan_dy = 0;
+            job.v = pan_raw;
+            if (cur_gen_tex >= 0 && fabs(cur_view.d - job.v.d) <= 1e-9 * job.v.d) {
+                job.v.d = cur_view.d;
+                job.v.xl = cur_view.xl + round((job.v.xl - cur_view.xl) / job.v.d) * job.v.d;
+                job.v.yt = cur_view.yt + round((job.v.yt - cur_view.yt) / job.v.d) * job.v.d;
+            }
+            pan_last = job.v; pan_valid = 1;
+            path_reset(job.v); s_tgt = s_of(job.v); /* a pan starts a new path */
+        }
         if (changed) {
             job.focus_row = (int)mouse_y;
             job.bg_node = 0;
