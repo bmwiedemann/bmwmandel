@@ -1070,22 +1070,26 @@ static void save_png(const char *name, const uint32_t *p, int w, int h)
     printf("saved %s\n", name);
 }
 
+static double zoom_pct = 20;       /* zoom step per wheel notch, percent */
+
+/* print the parameters of view j, the same for mandel_sdl and mandel: this
+   screen size, centre, width and the iteration count of that view, so
+   mandel_sdl starts exactly there and mandel renders the same picture */
 static void print_cmd(const job_t *j)
 {
-    /* batch renderer with --flip: sample row v is at y1 + (SH-1-v)*ds, ds = d/ss,
-       and output pixel j is centred on sample j*ss + (ss-1)/2; align those
-       centres with the screen pixels */
-    const int ss = 2;
-    double ds = j->v.d / ss, c = (ss - 1) / 2.0;
-    double x1 = j->v.xl - c * ds;
-    double y1 = j->v.yt - ((double)H * ss - 1 - c) * ds;
-    char sh[64] = "", pal[96] = "";
+    char sh[64], extra[160] = "";
     if (j->shade && j->prec != PREC_FLOAT) snprintf(sh, sizeof sh, " --shade %s --de-px %g", shadename[j->shade], j->de_px);
+    else snprintf(sh, sizeof sh, " --shade off");
+    int n = 0;
     if (hue0 != 1000 || hstep != 70 || bright != 255 || dark != 255)
-        snprintf(pal, sizeof pal, " --hue0 %d --hstep %d --bright %d --dark %d", hue0, hstep, bright, dark);
-    printf("./mandel --x1 %.17g --y1 %.17g --span %.17g --canvas %dx%d --ss %d --iter %d --flip%s%s%s -o out.png\n",
-           x1, y1, j->v.d * W, W, H, ss, iter_at(j->maxit, j->v),
-           j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh, pal);
+        n += snprintf(extra + n, sizeof extra - n, " --hue0 %d --hstep %d --bright %d --dark %d", hue0, hstep, bright, dark);
+    if (iter_lv != 7.0) n += snprintf(extra + n, sizeof extra - n, " --iter-double %g", iter_lv);
+    if (zoom_pct != 20) snprintf(extra + n, sizeof extra - n, " --zoom %g", zoom_pct);
+    char prm[512];
+    snprintf(prm, sizeof prm, "--x %.17g --y %.17g --width %.17g --size %dx%d --iter %d%s%s%s",
+             j->v.xl + j->v.d * W / 2, j->v.yt - j->v.d * H / 2, j->v.d * W, W, H, iter_at(j->maxit, j->v),
+             j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh, extra);
+    printf("./mandel_sdl %s\n./mandel %s --ss 2 -o out.png\n", prm, prm);
     fflush(stdout);
 }
 
@@ -1093,7 +1097,7 @@ static void usage(void)
 {
     fprintf(stderr,
         "usage: mandel_sdl [options]\n"
-        "  --x X --y Y         center (default -0.5 0)\n"
+        "  --x X --y Y         centre (default -0.5 0)\n"
         "  --width S           visible complex width (default 3.5, or fits height 3)\n"
         "  --iter N            max iterations at the home view (default 1000)\n"
         "  --iter-double L     ... doubling every L zoom levels (factor 2 each;\n"
@@ -1105,13 +1109,14 @@ static void usage(void)
         "                      not with --float)\n"
         "  --de-px F           distance threshold in pixels (default 1)\n"
         "  --hue0 H --hstep S --bright B --dark D   palette (default 1000 70 255 255)\n"
-        "  --window WxH        windowed instead of full screen\n");
+        "  --size WxH          windowed with W x H pixels instead of full screen\n"
+        "`p` and `s` print these parameters for a view; mandel takes them too.\n");
     exit(1);
 }
 
 int main(int argc, char **argv)
 {
-    double cx = -0.5, cy = 0, width = 0, zoom_pct = 20, de_px = 1.0;
+    double cx = -0.5, cy = 0, width = 0, de_px = 1.0;
     int maxit = 1000, prec = PREC_DOUBLE, win_w = 0, win_h = 0, shade = SHADE_LIGHT;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -1135,10 +1140,10 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--hstep")) hstep = (int)arg_long(a, ARG, -1000000, 1000000);
         else if (!strcmp(a, "--bright")) bright = (int)arg_long(a, ARG, 0, 255);
         else if (!strcmp(a, "--dark")) dark = (int)arg_long(a, ARG, 0, 255);
-        else if (!strcmp(a, "--window")) {
+        else if (!strcmp(a, "--size")) {
             char tail;
             if (sscanf(ARG, "%dx%d%c", &win_w, &win_h, &tail) != 2 || win_w < 1 || win_h < 1) {
-                fprintf(stderr, "--window: expected WxH with W,H >= 1\n"); return 1;
+                fprintf(stderr, "--size: expected WxH with W,H >= 1\n"); return 1;
             }
         }
         else usage();
@@ -1179,6 +1184,14 @@ int main(int argc, char **argv)
     int nw, nh, ww, wh;
     SDL_GetRenderOutputSize(ren, &nw, &nh);
     SDL_GetWindowSize(win, &ww, &wh);
+    if (win_w > 0 && (nw != win_w || nh != win_h) && nw > 0 && nh > 0) {
+        /* --size is in pixels, the window in window units (high density
+           displays have more pixels per unit) */
+        SDL_SetWindowSize(win, (int)lround((double)win_w * ww / nw), (int)lround((double)win_h * wh / nh));
+        SDL_SyncWindow(win);
+        SDL_GetRenderOutputSize(ren, &nw, &nh);
+        SDL_GetWindowSize(win, &ww, &wh);
+    }
     double pxscale = ww > 0 ? (double)nw / ww : 1.0; /* window coords -> pixels */
     set_size(ren, nw, nh);
     fprintf(stderr, "render size %dx%d (%.2f px per window unit), %s kernels\n", W, H, pxscale, simd_name());

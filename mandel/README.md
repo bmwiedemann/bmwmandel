@@ -42,7 +42,7 @@ Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, gen
 
     sudo zypper in SDL3-devel     # `make` builds mandel_sdl once SDL3 is found
     ./mandel_sdl                  # full screen at desktop resolution
-    ./mandel_sdl --window 1280x800 --x -0.7435 --y 0.1314 --width 0.01 --zoom 15
+    ./mandel_sdl --size 1280x800 --x -0.7435 --y 0.1314 --width 0.01 --zoom 15
 
 | input | action |
 |---|---|
@@ -54,8 +54,8 @@ Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, gen
 | `c` | shading near the set: cycles light (default) → off (original colours) → dark |
 | `[` / `]` | shading distance threshold ÷/× 1.5 (default `--de-px 1`) |
 | `r` | reset view |
-| `p` | print the matching `mandel` command for a hi-res render of this view |
-| `s` | save the screen as PNG (centre and width in the filename), also prints the command |
+| `p` | print the parameters of this view, as `mandel_sdl` and `mandel` commands |
+| `s` | save the screen as PNG (centre and width in the filename), also prints the parameters |
 | `Esc` / `q` | quit |
 
 The iteration depth follows the zoom. `--iter` applies at the home view, and the count
@@ -64,8 +64,10 @@ and capped at 65534. So 1000 at home reaches the cap after about 42 levels, just
 (about 44 levels), and zooming out lowers it the same way. Each keyframe is rendered with
 the depth of its own level. The title, `p` and `s` show the actual count.
 
-The imaginary axis points up, so add `--flip` when rendering the same view with `mandel`;
-the printed command already includes it.
+`mandel_sdl` and `mandel` take the same parameters for a view (`--x --y --width --size
+--iter`, precision, shading, palette), so the line `p` and `s` print restarts `mandel_sdl`
+exactly there, and `mandel` with it renders the same picture (bit for bit with `--ss 1`;
+the printed `mandel` command adds `--ss 2` for a smoother hi-res render).
 
 Zooming is animated. The visible view glides toward the target with exponential easing
 (time constant about 90 ms), and further wheel notches extend the target, so continuous
@@ -169,10 +171,12 @@ iteration count depends on exactly how the old compiler spilled x87 registers.
 
 ## Custom renders
 
-    ./mandel --x1 -0.7518 --y1 0.1441 --span 0.0154 --canvas 4000x4000 --ss 4 \
+    ./mandel --x -0.7441 --y 0.1518 --width 0.0154 --size 4000x4000 --ss 4 \
              --iter 30000 --crop 3000x4000+600+0 -o zoom.png
 
-`--flip` puts y1 at the bottom (math orientation). `--hue0/--hstep/--bright/--dark`
+`--x/--y` is the centre and `--width` the complex width of the canvas; the imaginary axis
+points up, as in `mandel_sdl`, unless `--y-down` (the orientation of the 2007 images, which
+the presets use). `--hue0/--hstep/--bright/--dark`
 set the palette. `--filter box|lanczos|mitchell|triangle` and `--resize exact` select a
 plain float resampler. Iteration counts are stored as uint16, so `--iter` must be < 65535.
 

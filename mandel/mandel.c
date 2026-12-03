@@ -24,13 +24,18 @@
  *     while n < maxit:  if zx^2+zy^2 > 4: escaped with n;  n++; z = z^2 + c
  * Color: UColor.getColorInt(hue0 + n*hstep, dark, bright), inside = black.
  *
- * Geometry (like fractal.c): the canvas is W x H output pixels, rendered as
- * (W*ss) x (H*ss) samples.  Sample (u,v) is at
- *     x = x1 + u*d,  y = y1 + v*d,   d = span/(W*ss)
- * so row 0 is y1 (fractal.c wrote rows bottom-up in math terms; this makes the
- * image the complex conjugate of the "normal" view; use --flip for y-up).
- * The samples are then reduced by factor ss with a resize filter
- * (box / lanczos / mitchell), and finally cropped.
+ * Geometry: the canvas is W x H output pixels (--size), centred on --x/--y
+ * and --width wide, with the imaginary axis up -- the same parameters as
+ * mandel_sdl, so its `p`/`s` output works for both.  Output pixel (i,j) is at
+ *     x = cx + (i - W/2)*d,  y = cy - (j - H/2)*d,   d = width/W
+ * like the screen pixels of mandel_sdl.  It is rendered as (W*ss) x (H*ss)
+ * samples, sample (u,v) at x = x1 + u*ds and y = y1 + (SH-1-v)*ds (ds = d/ss),
+ * x1/y1 chosen so that each output pixel is centred on its samples.  --y-down
+ * (and the presets) instead put row 0 at the bottom in math terms, as
+ * fractal.c did (sample row v at y1 + v*ds: the complex conjugate of the
+ * normal view); the presets give x1/y1 directly, so the 2007 images are
+ * reproduced bit for bit.  The samples are then reduced by factor ss with a
+ * resize filter (box / lanczos / mitchell), and finally cropped.
  *
  * Reverse-engineered from the 2007 PNGs (see README.md):
  *   - both: 9000x9000 canvas rendered at 18000x18000 (ss=2), maxit=30000,
@@ -127,9 +132,9 @@ static void usage(void)
         "usage: mandel [options] -o out.png\n"
         "  --preset NAME       full     : fractal.png (9000x7000, x -2..1)\n"
         "                      07518+01441 : fractal-07518+01441.png (6750x9000)\n"
-        "  --x1 X --y1 Y       complex coordinate of canvas sample (0,0)\n"
-        "  --span S            complex width of the canvas (height = S*H/W)\n"
-        "  --canvas WxH        canvas size in output pixels (default 1000x1000)\n"
+        "  --x X --y Y         centre of the canvas (default -0.5 0)\n"
+        "  --width S           complex width of the canvas (height = S*H/W; default 3)\n"
+        "  --size WxH          canvas size in output pixels (default 1000x1000)\n"
         "  --crop WxH+X+Y      output only this part of the canvas\n"
         "  --ss K              supersampling factor (render K*W x K*H, then reduce)\n"
         "  --filter F          box|lanczos|mitchell|triangle (default lanczos)\n"
@@ -139,7 +144,7 @@ static void usage(void)
         "  --iter N            max iterations (< 65535, default 1000)\n"
         "  --hue0 H --hstep S  hue = H + n*S (default 1000, 70)\n"
         "  --bright B --dark D UColor parameters (default 255 255)\n"
-        "  --flip              put y1 at the bottom (math orientation)\n"
+        "  --y-down            imaginary axis down, as fractal.c (the presets set it)\n"
         "  --x87               80-bit long double scalar iteration (slow; mimics the\n"
         "                      2007 i686 build -- presets enable it)\n"
         "  --double            IEEE double iteration, SIMD (fast; default)\n"
@@ -149,16 +154,19 @@ static void usage(void)
         "                      estimate (default off; not with --float)\n"
         "  --de-px F           distance threshold in output pixels (default 1)\n"
         "  --no-cardioid       don't skip main cardioid / period-2 bulb\n"
+        "  --iter-double L --zoom PCT   accepted and ignored (mandel_sdl options),\n"
+        "                      so its printed parameters work here unchanged\n"
         "  -o FILE             .png or .ppm output\n");
     exit(1);
 }
 
 int main(int argc, char **argv)
 {
-    double x1 = -2, y1 = -1.5, span = 3;
+    double cx = -0.5, cy = 0, span = 3, x1 = 0, y1 = 0;
+    int corner = 0;   /* x1/y1 given (by a preset), unless --x/--y/--width follow */
     long W = 1000, H = 1000, cw = -1, ch = -1, cx0 = 0, cy0 = 0;
     int ss = 1, f = F_LANCZOS, maxit = 1000, hue0 = 1000, hstep = 70, bright = 255, dark = 255;
-    int flip = 0, fl32 = 0, x87 = 0, im = 1, shade = 0;
+    int ydown = 0, fl32 = 0, x87 = 0, im = 1, shade = 0;
     double de_px = 1.0;
     const char *outname = NULL;
 
@@ -173,12 +181,16 @@ int main(int argc, char **argv)
                 /* fractal.png: 9000x9000 canvas over [-2,1]^2-ish, cropped to 9000x7000 */
                 x1 = -2; y1 = -1.5; span = 3; W = H = 9000; cw = 9000; ch = 7000; cx0 = 0; cy0 = 1000;
                 maxit = 30000; bright = 205; ss = 2; f = F_LANCZOS; im = 1; x87 = 1;
+                corner = ydown = 1;
             } else if (!strcmp(p, "07518+01441")) {
                 /* fractal.c main(): s=0.0154, x1=-0.7518, y1=0.1441; Makefile:
                    resize 9000x9000 -crop 6750x9000+1350+0 */
                 x1 = -0.7518; y1 = 0.1441; span = 0.0154; W = H = 9000; cw = 6750; ch = 9000; cx0 = 1350; cy0 = 0;
                 maxit = 30000; bright = 255; ss = 2; f = F_LANCZOS; im = 1; x87 = 1;
+                corner = ydown = 1;
             } else usage();
+            /* the same view as a centre, for --x/--y/--width modifying it */
+            cx = x1 + span / 2; cy = y1 + span * H / W / 2;
         }
     }
 
@@ -187,12 +199,13 @@ int main(int argc, char **argv)
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
         char tail;
         if (!strcmp(a, "--preset")) (void)ARG; /* applied above */
-        else if (!strcmp(a, "--x1")) x1 = arg_double(a, ARG);
-        else if (!strcmp(a, "--y1")) y1 = arg_double(a, ARG);
-        else if (!strcmp(a, "--span")) span = arg_double(a, ARG);
-        else if (!strcmp(a, "--canvas")) {
+        else if (!strcmp(a, "--x")) { cx = arg_double(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--y")) { cy = arg_double(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--width")) { span = arg_double(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--iter-double") || !strcmp(a, "--zoom")) (void)ARG;
+        else if (!strcmp(a, "--size")) {
             if (sscanf(ARG, "%ldx%ld%c", &W, &H, &tail) != 2 || W < 1 || H < 1 || W > 1000000 || H > 1000000) {
-                fprintf(stderr, "--canvas: expected WxH, 1..1000000\n"); return 1;
+                fprintf(stderr, "--size: expected WxH, 1..1000000\n"); return 1;
             }
         }
         else if (!strcmp(a, "--crop")) {
@@ -211,7 +224,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--hstep")) hstep = (int)arg_long(a, ARG, -1000000, 1000000);
         else if (!strcmp(a, "--bright")) bright = (int)arg_long(a, ARG, 0, 255);
         else if (!strcmp(a, "--dark")) dark = (int)arg_long(a, ARG, 0, 255);
-        else if (!strcmp(a, "--flip")) flip = 1;
+        else if (!strcmp(a, "--y-down")) ydown = 1;
         else if (!strcmp(a, "--float")) { fl32 = 1; x87 = 0; }
         else if (!strcmp(a, "--shade")) {
             const char *p = ARG;
@@ -230,13 +243,21 @@ int main(int argc, char **argv)
     }
     if (!outname) usage();
     if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
-    if (!(span > 0)) { fprintf(stderr, "--span must be > 0\n"); return 1; }
+    if (!(span > 0)) { fprintf(stderr, "--width must be > 0\n"); return 1; }
     if (shade && fl32) { fprintf(stderr, "--shade needs --double or --x87\n"); return 1; }
     if (cw < 0) { cw = W; ch = H; cx0 = cy0 = 0; }
     if (cx0 < 0 || cy0 < 0 || cx0 + cw > W || cy0 + ch > H) { fprintf(stderr, "crop outside canvas\n"); return 1; }
 
     long SW = W * ss, SH = H * ss;
     double d = span / (double)SW;
+    if (!corner) {
+        /* output pixel centres where mandel_sdl has its screen pixels (same
+           expressions, so with --ss 1 the samples are the same numbers) */
+        double dp = span / W, c = (ss - 1) / 2.0;
+        x1 = cx - dp * W / 2 - c * d;
+        y1 = ydown ? cy - dp * H / 2 - c * d : cy + dp * H / 2 - ((double)SH - 1 - c) * d;
+    }
+    const int flip = !ydown;
 
     /* which samples are needed for the cropped output */
     long ux0, ux1, vy0, vy1;
