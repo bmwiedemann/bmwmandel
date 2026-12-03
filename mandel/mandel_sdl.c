@@ -147,26 +147,32 @@ static int pub_gen = -1;          /* generation the bands in pix belong to */
 static view_t pub_view;
 static int pub_maxit, pub_prec, pub_shade;
 static double pub_de_px;
-static unsigned char pub_done[MAXBANDS];
+static unsigned char pub_done[MAXBANDS]; /* bands complete (shown on screen) */
 static int pub_ndone;
+static uint16_t *pub_rx;          /* per row y: valid columns [rx[2y], rx[2y+1]) of
+                                     pix; a band is done once all its rows are full */
 static double pub_spent;          /* seconds computed so far for these bands */
 static double pub_time;           /* seconds for the finished render, else 0 */
 
 /* earlier screen renders, finished or cancelled part way, kept by the render
    thread (only it uses them).  When the target comes back to one of them --
    zooming in and out again -- its bands are taken over: no work is lost, and
-   a finished one is done at once instead of being computed again. */
+   a finished one is done at once instead of being computed again.  When the
+   target is panned by whole pixels, the valid pixels of the best one are
+   shifted into the new render, so a drag of many small steps computes each
+   new pixel only once, even though it cancels most renders part way. */
 #define NSHOT 4
 typedef struct {
     uint32_t *pix;       /* W*H, NULL until first used */
-    int valid; unsigned age;
+    uint16_t *rx;        /* 2*H: valid columns per row, as pub_rx */
+    int valid; unsigned age; long nvalid; /* number of valid pixels */
     view_t v; int maxit, prec, shade; double de_px;
     unsigned char done[MAXBANDS]; int ndone; double spent;
 } shot_t;
 static shot_t shots[NSHOT];
 static unsigned shot_age;
-static int src_shot = -1;         /* shot the current screen job copies from, shifted */
-static int src_ox, src_oy;        /* by this many pixels: new (x,y) = shot (x+ox, y+oy) */
+static int pan_oy;                /* screen job panned from a shot: new y = shot y - pan_oy */
+static int pan_job;
 
 /* path nodes (zoom history).  The list and the image fields are modified
    under mtx; the render thread looks nodes up by id under mtx only. */
@@ -236,34 +242,52 @@ static int views_close(view_t s, view_t t)
     return fabs(s.xl - t.xl) < eps && fabs(s.yt - t.yt) < eps && fabs(s.d - t.d) * (W + H) < eps;
 }
 
+static long rx_count(const uint16_t *rx)
+{
+    long n = 0;
+    for (int y = 0; y < H; y++) n += rx[2 * y + 1] - rx[2 * y];
+    return n;
+}
+
+static void swap_pub(shot_t *o)
+{
+    uint32_t *t = o->pix; o->pix = pix; pix = t;
+    uint16_t *r = o->rx; o->rx = pub_rx; pub_rx = r;
+}
+
 /* render thread, mtx held: a new screen job replaces the published render.
-   That one goes to a shot (if it has any bands); the new job starts from a
-   shot or complete keyframe of (practically) the same view, if there is one. */
+   That one goes to a shot (if it has any valid pixels); the new job starts
+   from a shot or complete keyframe of (practically) the same view, if there is
+   one, else from the valid pixels of a shot on the same pixel grid, shifted. */
 static void start_screen_job(const job_t *j, int gen)
 {
-    if (pub_gen >= 0 && pub_ndone > 0) {
-        /* replace a free slot, else the least complete (then oldest) one: a
-           drag cancels many renders after a few bands, and those must not
-           push out the finished render they are shifted copies of */
+    long nv = pub_gen >= 0 ? rx_count(pub_rx) : 0;
+    if (nv > 0) {
+        /* replace a free slot, else the one with the fewest valid pixels (then
+           the oldest): those of a render a drag cancelled early are mostly in
+           the one it was shifted from */
         int k = 0;
         for (int i = 1; i < NSHOT; i++)
-            if (shots[k].valid && (!shots[i].valid || shots[i].ndone < shots[k].ndone ||
-                                   (shots[i].ndone == shots[k].ndone && shots[i].age < shots[k].age))) k = i;
+            if (shots[k].valid && (!shots[i].valid || shots[i].nvalid < shots[k].nvalid ||
+                                   (shots[i].nvalid == shots[k].nvalid && shots[i].age < shots[k].age))) k = i;
         shot_t *o = &shots[k];
         if (!o->pix) o->pix = xmalloc(sizeof(uint32_t) * W * H);
-        uint32_t *t = o->pix; o->pix = pix; pix = t;
-        o->valid = 1; o->age = ++shot_age;
+        if (!o->rx) o->rx = xmalloc(2 * sizeof(uint16_t) * H);
+        swap_pub(o);
+        o->valid = 1; o->age = ++shot_age; o->nvalid = nv;
         o->v = pub_view; o->maxit = pub_maxit; o->prec = pub_prec; o->shade = pub_shade; o->de_px = pub_de_px;
         memcpy(o->done, pub_done, sizeof pub_done); o->ndone = pub_ndone; o->spent = pub_spent;
     }
     pub_gen = gen; pub_view = j->v; pub_time = 0; pub_spent = 0; pub_ndone = 0;
     pub_maxit = j->maxit; pub_prec = j->prec; pub_shade = j->shade; pub_de_px = j->de_px;
     memset(pub_done, 0, sizeof pub_done);
+    memset(pub_rx, 0, 2 * sizeof(uint16_t) * H);
+    pan_job = 0;
     for (int i = 0; i < NSHOT; i++) {
         shot_t *o = &shots[i];
         if (!o->valid || !views_close(o->v, j->v) ||
             !same_look(o->maxit, o->prec, o->shade, o->de_px, j->maxit, j->prec, j->shade, j->de_px)) continue;
-        uint32_t *t = o->pix; o->pix = pix; pix = t;
+        swap_pub(o);
         o->valid = 0;
         pub_view = o->v; /* the bands belong to exactly this view */
         memcpy(pub_done, o->done, sizeof pub_done); pub_ndone = o->ndone; pub_spent = o->spent;
@@ -275,16 +299,18 @@ static void start_screen_job(const job_t *j, int gen)
             if (!n->complete || !node_params_match(n, j) || !views_close(n->v, j->v)) continue;
             for (long p = 0; p < (long)W * H; p++)
                 pix[p] = 0xFF000000u | (uint32_t)n->img[3 * p] << 16 | (uint32_t)n->img[3 * p + 1] << 8 | n->img[3 * p + 2];
+            for (int y = 0; y < H; y++) { pub_rx[2 * y] = 0; pub_rx[2 * y + 1] = W; }
             pub_view = n->v;
             memset(pub_done, 1, NB); pub_ndone = NB; pub_spent = 0;
             break;
         }
     }
-    /* panned: an earlier render on the same pixel grid, shifted by whole
-       pixels, supplies the overlapping part (the pan snaps to that grid) */
-    src_shot = -1;
-    if (pub_ndone == 0) {
-        double best = 0;
+    /* panned: the shot on the same pixel grid (the pan snaps to it) with the
+       most valid pixels on the new screen supplies them, shifted by whole
+       pixels: new (x,y) = shot (x+ox, y+oy) */
+    if (pub_ndone == 0 && rx_count(pub_rx) == 0) {
+        long best = 0;
+        int src = -1, sox = 0, soy = 0;
         for (int i = 0; i < NSHOT; i++) {
             shot_t *o = &shots[i];
             if (!o->valid || fabs(o->v.d - j->v.d) > 1e-9 * j->v.d ||
@@ -292,27 +318,40 @@ static void start_screen_job(const job_t *j, int gen)
             double fx = (j->v.xl - o->v.xl) / j->v.d, fy = (o->v.yt - j->v.yt) / j->v.d;
             long ox = lround(fx), oy = lround(fy);
             if (fabs(fx - ox) > 1e-3 || fabs(fy - oy) > 1e-3 || labs(ox) >= W || labs(oy) >= H) continue;
-            double score = (double)o->ndone * (W - labs(ox)) * (H - labs(oy));
-            if (score > best) { best = score; src_shot = i; src_ox = (int)ox; src_oy = (int)oy; }
+            long n = 0;
+            for (int y = 0; y < H; y++) {
+                int ys = y + (int)oy;
+                if (ys < 0 || ys >= H) continue;
+                int x0 = o->rx[2 * ys] - (int)ox, x1 = o->rx[2 * ys + 1] - (int)ox;
+                if (x0 < 0) x0 = 0;
+                if (x1 > W) x1 = W;
+                if (x1 > x0) n += x1 - x0;
+            }
+            if (n > best) { best = n; src = i; sox = (int)ox; soy = (int)oy; }
+        }
+        if (src >= 0) {
+            const shot_t *o = &shots[src];
+            for (int y = 0; y < H; y++) {
+                int ys = y + soy, x0 = 0, x1 = 0;
+                if (ys >= 0 && ys < H) {
+                    x0 = o->rx[2 * ys] - sox; x1 = o->rx[2 * ys + 1] - sox;
+                    if (x0 < 0) x0 = 0;
+                    if (x1 > W) x1 = W;
+                    if (x1 <= x0) x0 = x1 = 0;
+                    else memcpy(pix + (long)y * W + x0, o->pix + (long)ys * W + x0 + sox, sizeof(uint32_t) * (x1 - x0));
+                }
+                pub_rx[2 * y] = x0; pub_rx[2 * y + 1] = x1;
+            }
+            for (int b = 0; b < NB; b++) {
+                int full = 1;
+                for (int y = b * BAND; y < (b + 1) * BAND && y < H && full; y++)
+                    full = pub_rx[2 * y] == 0 && pub_rx[2 * y + 1] == W;
+                pub_done[b] = full; pub_ndone += full;
+            }
+            pan_job = 1; pan_oy = soy;
         }
     }
     if (pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
-}
-
-/* shifted reuse (render thread): is row y of the new render in the source,
-   and which columns [*x0,*x1) of it? */
-static int src_row(int y, int *x0, int *x1)
-{
-    int ys = y + src_oy;
-    if (src_shot < 0 || ys < 0 || ys >= H || !shots[src_shot].done[ys / BAND]) return 0;
-    *x0 = src_ox < 0 ? -src_ox : 0;
-    *x1 = src_ox > 0 ? W - src_ox : W;
-    return 1;
-}
-
-static void src_copy_row(uint32_t *dst, int y, int x0, int x1)
-{
-    memcpy(dst + x0, shots[src_shot].pix + (long)(y + src_oy) * W + x0 + src_ox, sizeof(uint32_t) * (x1 - x0));
 }
 
 static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slow renders */
@@ -348,21 +387,10 @@ static int render_thread(void *arg)
         /* band order: start at the focus band, then alternate outward */
         int fb = job.focus_row / BAND;
         const double spent0 = pub_spent; /* screen job: time of the bands taken over */
-        if (!bg && src_shot >= 0) {
-            /* panned: bands wholly inside the old image are copied first; then
-               the work starts at the old edge and goes into the new area */
-            for (int b = 0; b < NB; b++) {
-                int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND, all = !src_ox, x0, x1;
-                for (int j = 0; j < nb && all; j++) all = src_row(y0 + j, &x0, &x1);
-                if (!all) continue;
-                SDL_LockMutex(mtx);
-                for (int j = 0; j < nb; j++) src_copy_row(pix + (long)(y0 + j) * W, y0 + j, 0, W);
-                pub_done[b] = 1;
-                if (++pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
-                SDL_UnlockMutex(mtx);
-            }
-            if (src_oy > 0) fb = (H - src_oy) / BAND;
-            else if (src_oy < 0) fb = (-src_oy - 1) / BAND;
+        if (!bg && pan_job) {
+            /* panned: the work starts at the old edge and goes into the new area */
+            if (pan_oy > 0) fb = (H - pan_oy) / BAND;
+            else if (pan_oy < 0) fb = (-pan_oy - 1) / BAND;
         }
         if (fb < 0) fb = 0;
         if (fb >= NB) fb = NB - 1;
@@ -373,9 +401,9 @@ static int render_thread(void *arg)
             int y0 = b * BAND, nb = H - y0 < BAND ? H - y0 : BAND;
             if (!bg && pub_done[b]) continue; /* taken over from an earlier render */
             /* the part of the band that is known is copied, only the rest is
-               computed (outside the columns [kx0[j],kx1[j])): screen job after
-               a pan from an earlier render, keyframe shifted by a pan or
-               resumed */
+               computed (outside the columns [kx0[j],kx1[j])): screen job
+               shifted from an earlier render by a pan, keyframe shifted by a
+               pan or resumed */
             int kx0[BAND], kx1[BAND];
             if (bg) {
                 SDL_LockMutex(mtx);
@@ -393,11 +421,11 @@ static int render_thread(void *arg)
                 SDL_UnlockMutex(mtx);
                 if (skip < 0) break;   /* node gone, moved, or parameters changed */
                 if (skip) continue;
-            } else
+            } else /* only this thread writes pix and pub_rx: no lock needed */
                 for (int j = 0; j < nb; j++) {
-                    kx0[j] = kx1[j] = 0;
-                    if (src_row(y0 + j, &kx0[j], &kx1[j]))
-                        src_copy_row(band + (long)j * W, y0 + j, kx0[j], kx1[j]);
+                    int y = y0 + j;
+                    kx0[j] = pub_rx[2 * y]; kx1[j] = pub_rx[2 * y + 1];
+                    memcpy(band + (long)j * W + kx0[j], pix + (long)y * W + kx0[j], sizeof(uint32_t) * (kx1[j] - kx0[j]));
                 }
             /* rows are split into chunks so all threads stay busy (load balance) */
             const int CH = 256, nch = (W + CH - 1) / CH;
@@ -448,6 +476,7 @@ static int render_thread(void *arg)
                 continue;
             }
             memcpy(pix + (long)y0 * W, band, sizeof(uint32_t) * W * nb);
+            for (int j = 0; j < nb; j++) { pub_rx[2 * (y0 + j)] = 0; pub_rx[2 * (y0 + j) + 1] = W; }
             pub_done[b] = 1;
             pub_spent = spent0 + (double)(SDL_GetPerformanceCounter() - t0) / SDL_GetPerformanceFrequency();
             if (++pub_ndone == NB) pub_time = fmax(pub_spent, 1e-6);
@@ -549,7 +578,13 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
     }
     free(pix);
     pix = xcalloc((size_t)W * H, sizeof(uint32_t));
-    for (int i = 0; i < NSHOT; i++) { free(shots[i].pix); shots[i].pix = NULL; shots[i].valid = 0; }
+    free(pub_rx);
+    pub_rx = xcalloc(2 * (size_t)H, sizeof(uint16_t));
+    for (int i = 0; i < NSHOT; i++) {
+        free(shots[i].pix); shots[i].pix = NULL;
+        free(shots[i].rx); shots[i].rx = NULL;
+        shots[i].valid = 0;
+    }
     pub_gen = -1; pub_ndone = 0;
     cur_gen_tex = -1; cur_nup = 0; cur_baked = 1;
     memset(cur_up, 0, sizeof cur_up);
