@@ -169,6 +169,27 @@ Match against the originals (fraction of identical pixels, fraction within ±2):
 The remaining differences are in chaotic pixel-noise areas near the set boundary. There the
 iteration count depends on exactly how the old compiler spilled x87 registers.
 
+## Zoom videos
+
+    ./mandel_zoom --x -0.743643887037151 --y 0.131825904205330 -o zoom.webm
+
+renders a video zooming smoothly from the overview (the home view of `mandel_sdl`) into
+the point `--x/--y`, by default 1920x1080 at 30 fps for 30 seconds, down to 90 % of the
+deepest zoom double precision resolves (`--depth`, counted in zoom levels; about 39 of 43
+levels at 1080p) or to `--width`. The zoom runs at constant speed (every second zooms by the
+same factor), easing in and out over the first and last second (`--ease`), and the target
+drifts to the screen centre during the first few levels. The iteration count follows the
+zoom as in `mandel_sdl` (`--iter` at the overview, `--iter-double`). Every frame is rendered
+in full; `--ss 2` supersamples to calm the shimmer of fine detail, at 4x the time. The
+parameters `p`/`s` print in `mandel_sdl` work too (their `--width` sets the final view).
+
+Frames are piped into `ffmpeg`, which must be installed. The default codec is AV1
+(SVT-AV1), royalty-free like VP9 (`--codec vp9`) and animated WebP (`--codec webp`, the
+default for a `.webp` file); `--codec h264` is there for old players. The container follows
+the file name (`.webm`, `.mkv`, `.mp4`, `.webp`); `--q` sets the quality, and `-o -` writes
+a PPM stream to stdout instead. On 16 cores with AVX-512 a frame of the example above takes
+0.03-0.2 s depending on depth, so the default video renders in about 3 minutes.
+
 ## Custom renders
 
     ./mandel --x -0.7441 --y 0.1518 --width 0.0154 --size 4000x4000 --ss 4 \

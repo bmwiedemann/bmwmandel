@@ -33,10 +33,13 @@ BINDIR  ?= $(PREFIX)/bin
 SDL3_CFLAGS = $(shell pkg-config --cflags sdl3 2>/dev/null)
 SDL3_LIBS   = $(shell pkg-config --libs sdl3 2>/dev/null)
 
-all: mandel $(if $(SDL3_LIBS),mandel_sdl)
+all: mandel mandel_zoom $(if $(SDL3_LIBS),mandel_sdl)
 
 mandel: mandel.c mandel_core.h
 	$(CC) $(CFLAGS) $(MANDEL_CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS)
+
+mandel_zoom: mandel_zoom.c mandel_core.h
+	$(CC) $(CFLAGS) $(MANDEL_CFLAGS) $(LDFLAGS) -o $@ $< $(OMP_LIBS) -lm
 
 mandel_sdl: mandel_sdl.c mandel_core.h
 	$(CC) $(CFLAGS) $(MANDEL_CFLAGS) $(SDL3_CFLAGS) $(LDFLAGS) -o $@ $< $(LDLIBS) $(SDL3_LIBS)
@@ -49,11 +52,11 @@ full.png: mandel
 
 install: all
 	install -d $(DESTDIR)$(BINDIR)
-	install -m 755 mandel $(DESTDIR)$(BINDIR)/
+	install -m 755 mandel mandel_zoom $(DESTDIR)$(BINDIR)/
 	if [ -e mandel_sdl ]; then install -m 755 mandel_sdl $(DESTDIR)$(BINDIR)/; fi
 
 # only what the Makefile itself generates: saved renders (mandel*.png) are yours
 clean:
-	rm -f mandel mandel_sdl full.png 07518+01441.png
+	rm -f mandel mandel_zoom mandel_sdl full.png 07518+01441.png
 
 .PHONY: all clean install
