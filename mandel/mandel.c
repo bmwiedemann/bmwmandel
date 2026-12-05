@@ -26,7 +26,10 @@
  *
  * Geometry: the canvas is W x H output pixels (--size), centred on --x/--y
  * and --width wide, with the imaginary axis up -- the same parameters as
- * mandel_sdl, so its `p`/`s` output works for both.  Output pixel (i,j) is at
+ * mandel_sdl, so its `p`/`s` output works for both.  --x/--y may have any
+ * number of digits (2048-bit fixed point, see mandel_deep.h); from about
+ * 1e-13 relative pixel size on, double iteration uses perturbation.
+ * Output pixel (i,j) is at
  *     x = cx + (i - W/2)*d,  y = cy - (j - H/2)*d,   d = width/W
  * like the screen pixels of mandel_sdl.  It is rendered as (W*ss) x (H*ss)
  * samples, sample (u,v) at x = x1 + u*ds and y = y1 + (SH-1-v)*ds (ds = d/ss),
@@ -58,7 +61,7 @@
 #include <omp.h>
 #endif
 
-#include "mandel_core.h"
+#include "mandel_deep.h"
 
 /* ------------------------------------------------------------------ */
 /* resize filters (ImageMagick semantics)                              */
@@ -133,7 +136,8 @@ static void usage(void)
         "  --preset NAME       full     : fractal.png (9000x7000, x -2..1)\n"
         "                      07518+01441 : fractal-07518+01441.png (6750x9000)\n"
         "  --x X --y Y         centre of the canvas (default -0.5 0)\n"
-        "  --width S           complex width of the canvas (height = S*H/W; default 3)\n"
+        "  --width S           complex width of the canvas (height = S*H/W; default 3),\n"
+        "                      down to about 1e-590 (deep zoom: perturbation)\n"
         "  --size WxH          canvas size in output pixels (default 1000x1000)\n"
         "  --crop WxH+X+Y      output only this part of the canvas\n"
         "  --ss K              supersampling factor (render K*W x K*H, then reduce)\n"
@@ -141,7 +145,7 @@ static void usage(void)
         "  --resize M          im: emulate ImageMagick 6 Q16 -resize (vertical pass\n"
         "                      first, intermediate clamped/rounded to 16 bit, final\n"
         "                      Q16->8 bit truncation; default), exact: float, rounded\n"
-        "  --iter N            max iterations (< 65535, default 1000)\n"
+        "  --iter N            max iterations (up to 2147483645, default 1000)\n"
         "  --hue0 H --hstep S  hue = H + n*S (default 1000, 70)\n"
         "  --bright B --dark D UColor parameters (default 255 255)\n"
         "  --y-down            imaginary axis down, as fractal.c (the presets set it)\n"
@@ -154,7 +158,8 @@ static void usage(void)
         "                      estimate (default off; not with --float)\n"
         "  --de-px F           distance threshold in output pixels (default 1)\n"
         "  --no-cardioid       don't skip main cardioid / period-2 bulb\n"
-        "  --iter-double L --zoom PCT   accepted and ignored (mandel_sdl options),\n"
+        "  --iter-double L --iter-max N --zoom PCT   accepted and ignored (mandel_sdl\n"
+        "                      options),\n"
         "                      so its printed parameters work here unchanged\n"
         "  -o FILE             .png or .ppm output\n");
     exit(1);
@@ -162,7 +167,8 @@ static void usage(void)
 
 int main(int argc, char **argv)
 {
-    double cx = -0.5, cy = 0, span = 3, x1 = 0, y1 = 0;
+    hp_t cx = hp_from_d(-0.5, 0), cy = hp_from_d(0, 0);
+    double span = ldexp(3, DSH), x1 = 0, y1 = 0;   /* span: scaled by 2^DSH */
     int corner = 0;   /* x1/y1 given (by a preset), unless --x/--y/--width follow */
     long W = 1000, H = 1000, cw = -1, ch = -1, cx0 = 0, cy0 = 0;
     int ss = 1, f = F_LANCZOS, maxit = 1000, hue0 = 1000, hstep = 70, bright = 255, dark = 255;
@@ -179,18 +185,19 @@ int main(int argc, char **argv)
         {
             if (!strcmp(p, "full")) {
                 /* fractal.png: 9000x9000 canvas over [-2,1]^2-ish, cropped to 9000x7000 */
-                x1 = -2; y1 = -1.5; span = 3; W = H = 9000; cw = 9000; ch = 7000; cx0 = 0; cy0 = 1000;
+                x1 = -2; y1 = -1.5; span = ldexp(3, DSH); W = H = 9000; cw = 9000; ch = 7000; cx0 = 0; cy0 = 1000;
                 maxit = 30000; bright = 205; ss = 2; f = F_LANCZOS; im = 1; x87 = 1;
                 corner = ydown = 1;
             } else if (!strcmp(p, "07518+01441")) {
                 /* fractal.c main(): s=0.0154, x1=-0.7518, y1=0.1441; Makefile:
                    resize 9000x9000 -crop 6750x9000+1350+0 */
-                x1 = -0.7518; y1 = 0.1441; span = 0.0154; W = H = 9000; cw = 6750; ch = 9000; cx0 = 1350; cy0 = 0;
+                x1 = -0.7518; y1 = 0.1441; span = ldexp(0.0154, DSH); W = H = 9000; cw = 6750; ch = 9000; cx0 = 1350; cy0 = 0;
                 maxit = 30000; bright = 255; ss = 2; f = F_LANCZOS; im = 1; x87 = 1;
                 corner = ydown = 1;
             } else usage();
             /* the same view as a centre, for --x/--y/--width modifying it */
-            cx = x1 + span / 2; cy = y1 + span * H / W / 2;
+            cx = hp_addd(hp_from_d(x1, 0), span / 2, DSH);
+            cy = hp_addd(hp_from_d(y1, 0), span * H / W / 2, DSH);
         }
     }
 
@@ -199,10 +206,10 @@ int main(int argc, char **argv)
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
         char tail;
         if (!strcmp(a, "--preset")) (void)ARG; /* applied above */
-        else if (!strcmp(a, "--x")) { cx = arg_double(a, ARG); corner = 0; }
-        else if (!strcmp(a, "--y")) { cy = arg_double(a, ARG); corner = 0; }
-        else if (!strcmp(a, "--width")) { span = arg_double(a, ARG); corner = 0; }
-        else if (!strcmp(a, "--iter-double") || !strcmp(a, "--zoom")) (void)ARG;
+        else if (!strcmp(a, "--x")) { cx = arg_hp(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--y")) { cy = arg_hp(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--width")) { span = arg_width(a, ARG); corner = 0; }
+        else if (!strcmp(a, "--iter-double") || !strcmp(a, "--iter-max") || !strcmp(a, "--zoom")) (void)ARG;
         else if (!strcmp(a, "--size")) {
             if (sscanf(ARG, "%ldx%ld%c", &W, &H, &tail) != 2 || W < 1 || H < 1 || W > 1000000 || H > 1000000) {
                 fprintf(stderr, "--size: expected WxH, 1..1000000\n"); return 1;
@@ -219,7 +226,7 @@ int main(int argc, char **argv)
             f = !strcmp(p, "box") ? F_BOX : !strcmp(p, "lanczos") ? F_LANCZOS
               : !strcmp(p, "mitchell") ? F_MITCHELL : !strcmp(p, "triangle") ? F_TRIANGLE : (usage(), 0);
         }
-        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, MAXIT_MAX);
         else if (!strcmp(a, "--hue0")) hue0 = (int)arg_long(a, ARG, -1000000000, 1000000000);
         else if (!strcmp(a, "--hstep")) hstep = (int)arg_long(a, ARG, -1000000, 1000000);
         else if (!strcmp(a, "--bright")) bright = (int)arg_long(a, ARG, 0, 255);
@@ -249,15 +256,25 @@ int main(int argc, char **argv)
     if (cx0 < 0 || cy0 < 0 || cx0 + cw > W || cy0 + ch > H) { fprintf(stderr, "crop outside canvas\n"); return 1; }
 
     long SW = W * ss, SH = H * ss;
-    double d = span / (double)SW;
+    double d = span / (double)SW;   /* sample spacing, scaled */
+    if (!(log2(d) - DSH >= -DEEP_MAX_E)) {
+        fprintf(stderr, "--width: too deep, samples must be larger than 2^-%d\n", DEEP_MAX_E); return 1;
+    }
+    /* the sample grid as a view: sample row v at yt - ysign * v * d */
+    view_t v;
+    int ysign = ydown ? -1 : 1;
+    v.d = d;
     if (!corner) {
         /* output pixel centres where mandel_sdl has its screen pixels (same
            expressions, so with --ss 1 the samples are the same numbers) */
         double dp = span / W, c = (ss - 1) / 2.0;
-        x1 = cx - dp * W / 2 - c * d;
-        y1 = ydown ? cy - dp * H / 2 - c * d : cy + dp * H / 2 - ((double)SH - 1 - c) * d;
+        v.xl = hp_addd(hp_addd(cx, -dp * W / 2, DSH), -c * d, DSH);
+        v.yt = ydown ? hp_addd(hp_addd(cy, -dp * H / 2, DSH), -c * d, DSH)
+                     : hp_addd(hp_addd(cy, dp * H / 2, DSH), c * d, DSH);
+    } else {
+        v.xl = hp_from_d(x1, 0);
+        v.yt = ydown ? hp_from_d(y1, 0) : hp_addd(hp_from_d(y1, 0), ((double)SH - 1) * d, DSH);
     }
-    const int flip = !ydown;
 
     /* which samples are needed for the cropped output */
     long ux0, ux1, vy0, vy1;
@@ -270,20 +287,23 @@ int main(int argc, char **argv)
 
     itype *it = xmalloc(sizeof(itype) * RW * RH);
 
-    rowfn_t rowfn = pick_rowfn(x87 ? PREC_X87 : fl32 ? PREC_FLOAT : PREC_DOUBLE);
-    rowdefn_t rowde = shade ? pick_rowdefn(x87 ? PREC_X87 : PREC_DOUBLE) : NULL;
-    uint8_t *dew = rowde ? xmalloc((size_t)RW * RH) : NULL; /* distance weights */
-    const double inv_thr = 1.0 / (de_px * d * ss);         /* threshold in output pixels */
-
     double t0 = now();
+    static refcache_t rc;
+    frame_t fr;
+    /* threshold in output pixels = de_px * ss samples */
+    frame_init(&fr, &v, (int)SW, (int)SH, ysign, maxit, x87 ? PREC_X87 : fl32 ? PREC_FLOAT : PREC_DOUBLE,
+               shade, de_px * ss, &rc, NULL, NULL, NULL);
+    if (fr.deep) {
+        char desc[160];
+        frame_desc(desc, sizeof desc, &fr);
+        fprintf(stderr, "  %s, %.2fs\n", desc, now() - t0);
+    }
+    uint8_t *dew = fr.de ? xmalloc((size_t)RW * RH) : NULL; /* distance weights */
+
     long done = 0;
 #pragma omp parallel for schedule(dynamic, 1)
     for (long r = 0; r < RH; r++) {
-        long v = vy0 + r;
-        long vv = flip ? (SH - 1 - v) : v;
-        double y = y1 + (double)vv * d;
-        if (rowde) rowde(x1, d, ux0, (int)RW, y, maxit, it + r * RW, dew + r * RW, inv_thr);
-        else rowfn(x1, d, ux0, (int)RW, y, maxit, it + r * RW);
+        frame_row(&fr, vy0 + r, ux0, (int)RW, it + r * RW, dew ? dew + r * RW : NULL);
         long dn;
 #pragma omp atomic capture
         dn = ++done;
@@ -292,12 +312,17 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "\n  iteration done in %.2fs\n", now() - t0);
 
-    /* palette */
-    float (*pal)[3] = xmalloc(sizeof(float[3]) * (INSIDE + 1));
-    for (int n = 0; n <= (int)INSIDE; n++) {
-        uint32_t c = (n == (int)INSIDE || n >= maxit) ? 0 : ucolor((long)hue0 + (long)n * hstep, dark, bright);
+    /* palette: one period of colours (palette_t), as floats; entry `period`
+       is black, for counts >= maxit */
+    palette_t pt;
+    palette_init(&pt, hue0, hstep, dark, bright, maxit);
+    const unsigned per = pt.period;
+    float (*pal)[3] = xmalloc(sizeof(float[3]) * (per + 1));
+    for (unsigned n = 0; n <= per; n++) {
+        uint32_t c = n == per ? 0 : pt.c[n];
         pal[n][0] = (float)(c >> 16); pal[n][1] = (float)((c >> 8) & 255); pal[n][2] = (float)(c & 255);
     }
+#define PAL(n) pal[(n) >= (itype)maxit ? per : (n) % per]
 
     /* downscale: vertical pass into a row buffer, then horizontal */
     uint8_t *img = xmalloc((size_t)3 * cw * ch);
@@ -313,9 +338,9 @@ int main(int argc, char **argv)
                 if (dew) { /* shade by distance estimate (inside stays black) */
                     const uint8_t *sw = dew + (wy[j].start + k - vy0) * RW;
                     for (long u = 0; u < RW; u++) {
-                        const float *p = pal[src[u]];
-                        float a = src[u] >= maxit ? 1.0f : sw[u] * (1.0f / 255);
-                        float add = shade == 2 && src[u] < maxit ? 255 * (1 - a) : 0;
+                        const float *p = PAL(src[u]);
+                        float a = src[u] >= (itype)maxit ? 1.0f : sw[u] * (1.0f / 255);
+                        float add = shade == 2 && src[u] < (itype)maxit ? 255 * (1 - a) : 0;
                         colbuf[3 * u] += w * (p[0] * a + add);
                         colbuf[3 * u + 1] += w * (p[1] * a + add);
                         colbuf[3 * u + 2] += w * (p[2] * a + add);
@@ -323,7 +348,7 @@ int main(int argc, char **argv)
                     continue;
                 }
                 for (long u = 0; u < RW; u++) {
-                    const float *p = pal[src[u]];
+                    const float *p = PAL(src[u]);
                     colbuf[3 * u] += w * p[0];
                     colbuf[3 * u + 1] += w * p[1];
                     colbuf[3 * u + 2] += w * p[2];

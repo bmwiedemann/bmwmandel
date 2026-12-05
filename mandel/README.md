@@ -60,9 +60,9 @@ Iteration times for a deep zoom (1920x1080, `--iter 32768`, Zen 5, 16 cores, gen
 
 The iteration depth follows the zoom. `--iter` applies at the home view, and the count
 doubles every 7 zoom levels deeper (`--iter-double L`, 0 = fixed), changing continuously
-and capped at 65534. So 1000 at home reaches the cap after about 42 levels, just before the precision limit of double
-(about 44 levels), and zooming out lowers it the same way. Each keyframe is rendered with
-the depth of its own level. The title, `p` and `s` show the actual count.
+and capped at `--iter-max` (default 1000000; a larger `--iter` stays as given). So 1000 at
+home reaches the cap after about 70 levels, and zooming out lowers it the same way. Each
+keyframe is rendered with the depth of its own level. The title, `p` and `s` show the actual count.
 
 `mandel_sdl` and `mandel` take the same parameters for a view (`--x --y --width --size
 --iter`, precision, shading, palette), so the line `p` and `s` print restarts `mandel_sdl`
@@ -80,9 +80,10 @@ The last six layers are kept, so the screen border stays covered by the wider ol
 while the zoomed-in centre is already sharp. Layers are drawn oldest first and newest on
 top, and they are transparent where they have no data, so a gap left by a cancelled render
 never covers anything. Once the target is finished, the screen shows exactly that render.
-Zooming stops at the precision limit of the
-chosen arithmetic (around 1e-16 relative for double and x87, since c is a double; around
-1e-7 for float).
+With `--double` (the default) zooming goes on far beyond the precision of double, to a
+view about 1e-590 wide (see [Deep zoom](#deep-zoom-perturbation-2048-bit-coordinates)).
+With `--x87` it stops at around 1e-16 relative (c is a double), with `--float` at around
+1e-7.
 
 ### Zoom history: zooming out without recomputing
 
@@ -95,9 +96,10 @@ position. The screen is then always covered by a stored keyframe, magnified at m
 so no computation is needed to zoom out. A fresh screen render still runs and sharpens the
 image when you stop.
 
-* **Memory:** about 24 MB per level at 3840×2160 (6 MB at 1920×1080). Double precision
-  allows about 44 levels, and zooming out stops at 4× the home view. So the history never
-  grows beyond about 1.1 GB at 4K. The window
+* **Memory:** about 24 MB per level at 3840×2160 (6 MB at 1920×1080). A deep zoom has up
+  to about 2000 levels, so the images are kept within `--history-mb` (default 2048). Beyond
+  that, the keyframes farthest from the current level lose their images. Zooming back there
+  renders the screen afresh. The window
   title shows the history state, e.g. `history 12/12 levels 290 MB`.
 * **Zooming in after a partial unzoom:** this drops the deeper part of the history. The new
   zoom is kept inside the current view, so the path stays nested.
@@ -175,8 +177,10 @@ iteration count depends on exactly how the old compiler spilled x87 registers.
 
 renders a video zooming smoothly from the overview (the home view of `mandel_sdl`) into
 the point `--x/--y`, by default 1920x1080 at 30 fps for 30 seconds, down to 90 % of the
-deepest zoom double precision resolves (`--depth`, counted in zoom levels; about 39 of 43
-levels at 1080p) or to `--width`. The zoom runs at constant speed (every second zooms by the
+deepest zoom the digits of `--x/--y` resolve (`--depth`, counted in zoom levels: a pixel the
+size of their last digit, but at least as deep as double precision reaches, about 43 levels
+at 1080p) or to `--width`. Give `--x/--y` with more digits for a deeper zoom; the frames
+then use perturbation (see below), with the target as reference point. The zoom runs at constant speed (every second zooms by the
 same factor), easing in and out over the first and last second (`--ease`), and the target
 drifts to the screen centre during the first few levels. The iteration count follows the
 zoom as in `mandel_sdl` (`--iter` at the overview, `--iter-double`). Every frame is rendered
@@ -199,7 +203,62 @@ a PPM stream to stdout instead. On 16 cores with AVX-512 a frame of the example 
 points up, as in `mandel_sdl`, unless `--y-down` (the orientation of the 2007 images, which
 the presets use). `--hue0/--hstep/--bright/--dark`
 set the palette. `--filter box|lanczos|mitchell|triangle` and `--resize exact` select a
-plain float resampler. Iteration counts are stored as uint16, so `--iter` must be < 65535.
+plain float resampler. Iteration counts are 32-bit, so `--iter` goes up to 2147483645. The
+sample buffer takes 4 bytes per sample (about 1 GB for the `full` preset), and the palette
+repeats every 1530/gcd(hstep, 1530) counts, so any count has its colour.
+`--x/--y` may have any number of digits, and `--width` goes down to about 1e-590.
+
+## Deep zoom (perturbation, 2048-bit coordinates)
+
+With double precision (the default in all three programs), views whose pixels are smaller
+than about 2^-42 times the coordinates switch from the plain kernels to perturbation. That is
+about 10 zoom levels before double runs out. From there the zoom goes on to pixels of
+2^-1990, a view about 1e-590 wide.
+
+* **Coordinates** are 2048-bit fixed-point numbers (`mandel_deep.h`, no library needed), and
+  pixel sizes are doubles scaled by 2^1000. `p`, `s` and the command line take and print the
+  centre with as many digits as the depth needs: about 600 at the deepest.
+* **Reference orbit:** one point, normally the view centre, is iterated with the precision
+  the view needs, at most 2048 bits. Its orbit is stored as doubles. If it escapes before
+  `--iter`, a grid of probe pixels picks a point that lives longer. A reference is kept for
+  the following views while it lies within about one view of them.
+* **Pixels** iterate only their offset from the reference in double precision:
+  dz' = (2Z + dz)·dz + dc. They rebase (dz = z, restart the reference at 0) whenever
+  |z| < |dz| or the reference has escaped, so one reference suffices.
+* **Below the double range:** pixel offsets smaller than 2^-1000 are stored scaled by 2^E
+  until they grow past it. The distance estimate's derivative is rescaled as it grows.
+* **Kernels:** AVX-512, AVX2 and NEON (4 doubles in GCC/clang vector extensions), and
+  scalar. They do the same operations in the same order (no FMA), so they give
+  bit-identical results.
+
+The results aren't bit-identical to direct iteration. Measured against the exact escape
+counts (each pixel's own orbit at full precision), perturbation was exact on 299 to 300 of
+300 sample pixels at every depth tested, from 2^-43 to 2^-1950. Plain double managed 220 of
+300 at 2^-43, and nearly none at 2^-52. So perturbation is also the more accurate of the
+two in the levels before the old limit. The exception is badly conditioned spots, where
+neighbouring pixels differ by 100000 iterations and more. There the counts are noise for
+any method short of exact iteration, and a different reference gives different noise.
+`mandel` reproduces a deep `mandel_sdl` view from the parameters `p`/`s` print, bit for
+bit at `--ss 1`, when both choose the same reference. `mandel_sdl` keeps a reference from
+an earlier view while it fits, so in such spots individual pixels can differ.
+
+Iteration times at the switch point, 1920x1080, `--iter 30000`, mean 2086 iterations per
+pixel, Zen 5, 16 cores, including choosing the reference (plain double would take 0.08 s,
+but inaccurately):
+
+| kernels | perturbation |
+|---|---|
+| avx512 | 0.32 s |
+| avx2 | 0.54 s |
+| scalar | 1.28 s |
+
+Perturbation costs about 3.5× the plain kernel per iteration. The cost doesn't grow with
+depth, except for the reference orbit: about 1.2 µs per iteration at 2048 bits and 0.3 µs
+at 640. A new reference for 65534 iterations at the deepest level takes about 0.2 s, and
+up to about 1 s if probing has to try several points. The orbit takes 16 bytes per
+iteration (plus up to a million of headroom), so 10 million iterations need about 0.2 GB.
+Deep views often need hundreds of thousands of iterations or more. Raise `--iter-max` in
+`mandel_sdl`/`mandel_zoom`, or give `mandel` a larger `--iter`.
 
 ## License
 

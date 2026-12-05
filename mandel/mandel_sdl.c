@@ -27,7 +27,9 @@
  *                    (shifted as little as needed) and fills the new strip
  *                    with scaled-up pixels at once
  *   + / -            double / halve max iterations
- *   1 / 2 / 3        precision: double / float (both SIMD) / x87 80-bit
+ *   1 / 2 / 3        precision: double / float (both SIMD) / x87 80-bit;
+ *                    double goes on beyond its precision with perturbation
+ *                    and 2048-bit coordinates (mandel_deep.h), to ~1e-590
  *   c                shading near the set: dark / light / off (original colours)
  *   [ / ]            shading distance threshold smaller / larger
  *   r                reset view
@@ -57,8 +59,9 @@
  * chain of nested views, with a keyframe at every factor 2 of zoom (integer
  * level s = log2(home scale / scale)) and at the path start.  The render
  * thread fills the keyframe images in the background when idle; they are kept
- * as RGB in system RAM (W*H*3 bytes each, about 44 levels at most with double
- * precision).  Zooming out walks back along the path (independent of the
+ * as RGB in system RAM (W*H*3 bytes each, up to --history-mb; beyond that the
+ * images farthest from the current level are dropped, as deep zoom goes on
+ * for about 2000 levels).  Zooming out walks back along the path (independent of the
  * pointer), so it needs no new computation and never stretches a pixel by more
  * than 2x.  Zooming in at the pointer continues the path from the current
  * position; the deeper keyframes already rendered are shifted by whole pixels
@@ -83,14 +86,17 @@
 #include <omp.h>
 #endif
 
-#include "mandel_core.h"
+#include "mandel_deep.h"
 
 #define BAND 16          /* rows per band */
 #define MAXBANDS 1024
 #define ANIM_TAU 0.09    /* seconds, time constant of the zoom/pan animation */
 
-/* a view: pixel (px,py) <-> c = (xl + px*d) + i*(yt - py*d) */
-typedef struct { double xl, yt, d; } view_t;
+/* a view (view_t, mandel_deep.h): pixel (px,py) <-> c = (xl + px*d) + i*(yt - py*d),
+   with xl, yt 2048-bit fixed point and d scaled by 2^DSH.  Offsets between
+   views are scaled doubles too: */
+static inline double vdx(hp_t a, hp_t b) { return hp_diff(a, b); }             /* a - b */
+static inline void vmove(hp_t *a, double off) { *a = hp_addd(*a, off, DSH); }  /* a += off */
 
 typedef struct {
     view_t v;
@@ -119,19 +125,23 @@ static inline uint32_t shade_px(uint32_t c, unsigned w, int mode)
 
 /* ---- shared state between UI thread and render thread ---- */
 static double dref;               /* scale of level 0 (the home view) */
-static double s_of(view_t v) { return log2(dref / v.d); }
+/* (as a difference: the ratio exceeds the range of a double beyond 2^1024) */
+static double s_of(view_t v) { return log2(dref) - log2(v.d); }
 
 /* iteration depth follows the zoom: the base count (--iter, '+'/'-') applies
    at the home view and doubles every iter_lv levels deeper, continuously, so
    zooming in raises it smoothly and zooming out lowers it again.  Images are
    compared by their base count: each one has the depth that belongs to its
-   own view.  iter_lv = 0 keeps the count fixed. */
+   own view.  iter_lv = 0 keeps the count fixed.  It grows up to iter_max
+   (a base count above that stays as it is). */
 static double iter_lv = 7.0;
+static int iter_max = 1000000;
 static int iter_at(int base, view_t v)
 {
     if (iter_lv <= 0) return base;
     double it = base * exp2(fmax(0.0, s_of(v)) / iter_lv);
-    return it < INSIDE - 1 ? (int)lround(it) : (int)INSIDE - 1;
+    int cap = base > iter_max ? base : iter_max;
+    return it < cap ? (int)lround(it) : cap;
 }
 
 static int W, H, NB;              /* render size in pixels, number of bands */
@@ -189,10 +199,11 @@ typedef struct {
     unsigned rev;        /* bumped when img or rx change (GPU copy is stale) */
     int maxit, prec, shade; double de_px; /* parameters img is rendered with */
 } node_t;
-#define MAXNODES 512
+#define MAXNODES 4096
 static node_t *nodes[MAXNODES];
 static int nnodes, node_next_id = 1;
 static size_t hist_bytes;        /* RAM used by keyframe images */
+static size_t hist_max = (size_t)2048 << 20; /* --history-mb */
 static int thread_idle;          /* mtx: render thread waits for work */
 static int taken_gen = -1;       /* mtx: generation the thread last picked up */
 
@@ -222,24 +233,24 @@ static int keyframe_ok(const node_t *n, const job_t *j)
     return n && n->img && n->rx && node_params_match(n, j) && !memcmp(&n->v, &j->v, sizeof n->v);
 }
 
-static uint32_t *palette;         /* ARGB per iteration count; only the render thread */
+static palette_t palette;         /* colour per escape count; only the render thread */
 static int pal_maxit = -1;
 static int hue0 = 1000, hstep = 70, bright = 255, dark = 255;
 
 static void build_palette(int maxit)
 {
     if (maxit == pal_maxit) return;
-    if (!palette) palette = xmalloc(sizeof(uint32_t) * (INSIDE + 1));
-    for (int n = 0; n <= (int)INSIDE; n++)
-        palette[n] = 0xFF000000u | ((n >= maxit) ? 0 : ucolor((long)hue0 + (long)n * hstep, dark, bright));
+    palette_init(&palette, hue0, hstep, dark, bright, maxit);
     pal_maxit = maxit;
 }
+
+static inline uint32_t pal_argb(itype n) { return 0xFF000000u | palette_get(&palette, n); }
 
 /* do two views differ by less than 1/20 pixel anywhere on screen? */
 static int views_close(view_t s, view_t t)
 {
     double eps = 0.05 * t.d;
-    return fabs(s.xl - t.xl) < eps && fabs(s.yt - t.yt) < eps && fabs(s.d - t.d) * (W + H) < eps;
+    return fabs(s.d - t.d) * (W + H) < eps && fabs(vdx(s.xl, t.xl)) < eps && fabs(vdx(s.yt, t.yt)) < eps;
 }
 
 static long rx_count(const uint16_t *rx)
@@ -315,7 +326,7 @@ static void start_screen_job(const job_t *j, int gen)
             shot_t *o = &shots[i];
             if (!o->valid || fabs(o->v.d - j->v.d) > 1e-9 * j->v.d ||
                 !same_look(o->maxit, o->prec, o->shade, o->de_px, j->maxit, j->prec, j->shade, j->de_px)) continue;
-            double fx = (j->v.xl - o->v.xl) / j->v.d, fy = (o->v.yt - j->v.yt) / j->v.d;
+            double fx = vdx(j->v.xl, o->v.xl) / j->v.d, fy = vdx(o->v.yt, j->v.yt) / j->v.d;
             long ox = lround(fx), oy = lround(fy);
             if (fabs(fx - ox) > 1e-3 || fabs(fy - oy) > 1e-3 || labs(ox) >= W || labs(oy) >= H) continue;
             long n = 0;
@@ -356,6 +367,10 @@ static void start_screen_job(const job_t *j, int gen)
 
 static long slow_us;              /* MANDEL_SLOW_US: delay per band, to test slow renders */
 
+/* the render thread gives up a job (also while computing a reference orbit)
+   as soon as a newer one is requested */
+static int gen_cancelled(void *arg) { return atomic_load(&cur_gen) != *(const int *)arg; }
+
 static int render_thread(void *arg)
 {
     (void)arg;
@@ -363,6 +378,10 @@ static int render_thread(void *arg)
     uint8_t *wt = xmalloc((size_t)W * BAND);
     uint32_t *band = xmalloc(sizeof(uint32_t) * W * BAND);
     int last = -1;
+    /* reference orbits for deep views: one cache for the screen, one for the
+       keyframes in the background (other levels: they would replace each
+       other's reference all the time) */
+    refcache_t *rc = xcalloc(2, sizeof *rc);
 
     for (;;) {
         SDL_LockMutex(mtx);
@@ -377,12 +396,13 @@ static int render_thread(void *arg)
         SDL_UnlockMutex(mtx);
 
         Uint64 t0 = SDL_GetPerformanceCounter();
-        rowfn_t rowfn = pick_rowfn(job.prec);
-        rowdefn_t rowde = job.shade ? pick_rowdefn(job.prec) : NULL;
-        const double inv_thr = 1.0 / (job.de_px * job.v.d);
         const view_t v = job.v;
         const int maxit = iter_at(job.maxit, v);
         build_palette(maxit);
+        frame_t fr;
+        if (!frame_init(&fr, &v, W, H, 1, maxit, job.prec, job.shade != SHADE_OFF, job.de_px, rc + (bg != 0), NULL,
+                        gen_cancelled, &gen))
+            continue; /* a newer job came while computing the reference orbit */
 
         /* band order: start at the focus band, then alternate outward */
         int fb = job.focus_row / BAND;
@@ -442,16 +462,13 @@ static int render_thread(void *arg)
                 if (len <= 0) continue;
                 itype *r = it + (long)j * W + x0;
                 uint32_t *o = band + (long)j * W + x0;
-                double y = v.yt - (double)(y0 + j) * v.d;
-                if (rowde) {
-                    uint8_t *wr = wt + (long)j * W + x0;
-                    rowde(v.xl, v.d, x0, len, y, maxit, r, wr, inv_thr);
+                uint8_t *wr = wt + (long)j * W + x0;
+                frame_row(&fr, y0 + j, x0, len, r, wr);
+                if (fr.de)
                     for (int i = 0; i < len; i++)
-                        o[i] = r[i] >= maxit ? palette[r[i]] : shade_px(palette[r[i]], wr[i], job.shade);
-                } else {
-                    rowfn(v.xl, v.d, x0, len, y, maxit, r);
-                    for (int i = 0; i < len; i++) o[i] = palette[r[i]];
-                }
+                        o[i] = r[i] >= (itype)maxit ? pal_argb(r[i]) : shade_px(pal_argb(r[i]), wr[i], job.shade);
+                else
+                    for (int i = 0; i < len; i++) o[i] = pal_argb(r[i]);
             }
             if (slow_us) SDL_DelayNS((Uint64)slow_us * 1000); /* testing aid */
             if (atomic_load(&cur_gen) != gen) break;
@@ -483,7 +500,9 @@ static int render_thread(void *arg)
             SDL_UnlockMutex(mtx);
         }
     }
-    free(it); free(wt); free(band);
+    for (int c = 0; c < 2; c++)
+        for (int i = 0; i < 3; i++) { free(rc[c].r[i].zx); free(rc[c].r[i].zy); }
+    free(rc); free(it); free(wt); free(band);
     return 0;
 }
 
@@ -596,14 +615,28 @@ static void set_size(SDL_Renderer *ren, int nw, int nh)
    deep zoom (magnified 2^20 times and more) would be a quad about 10^9 pixels
    wide, which renderers do not draw reliably: it went missing in some frames,
    leaving black holes on the screen. */
+/* where view v lies in the texels of view s: screen pixel (x,y) is texel
+   (a + x q, b + y q).  Computed this way round, a coarse image under a zoom
+   far beyond the range of a double (q underflows) stays finite. */
+static int view_in(view_t s, view_t v, double *a, double *b, double *q)
+{
+    *a = vdx(v.xl, s.xl) / s.d; *b = vdx(s.yt, v.yt) / s.d;
+    *q = fmax(v.d / s.d, 1e-300);
+    /* an image over 2^1000 times finer than the view: a, b, q overflow
+       (and it would be invisibly small anyway) */
+    return isfinite(*a) && isfinite(*b) && isfinite(*q);
+}
+
 static void blit(SDL_Renderer *ren, SDL_Texture *t, view_t s, view_t v,
                  double sx0, double sy0, double sx1, double sy1)
 {
-    double k = s.d / v.d, ox = (s.xl - v.xl) / v.d, oy = (v.yt - s.yt) / v.d;
-    double x0 = fmax(ox + sx0 * k, 0), x1 = fmin(ox + sx1 * k, W);
-    double y0 = fmax(oy + sy0 * k, 0), y1 = fmin(oy + sy1 * k, H);
+    double a, b, q;
+    if (!view_in(s, v, &a, &b, &q)) return;
+    double x0 = fmax((sx0 - a) / q, 0), x1 = fmin((sx1 - a) / q, W);
+    double y0 = fmax((sy0 - b) / q, 0), y1 = fmin((sy1 - b) / q, H);
     if (!(x0 < x1 && y0 < y1)) return;
-    double u0 = (x0 - ox) / k, u1 = (x1 - ox) / k, w0 = (y0 - oy) / k, w1 = (y1 - oy) / k;
+    double u0 = fmax(a + x0 * q, sx0), u1 = fmin(a + x1 * q, sx1);
+    double w0 = fmax(b + y0 * q, sy0), w1 = fmin(b + y1 * q, sy1);
     /* keep the source rectangle representable as floats: a sliver of one
        texel is all that is visible at such magnifications anyway */
     const double MINS = 1.0 / 256;
@@ -691,16 +724,18 @@ static view_t glide(view_t s, view_t t, double a)
 {
     view_t r;
     double dd = s.d - t.d;
+    double ox = vdx(t.xl, s.xl), oy = vdx(s.yt, t.yt);
+    r.xl = s.xl; r.yt = s.yt;
     if (fabs(dd) < 1e-9 * s.d) {
         r.d = t.d;
-        r.xl = s.xl + (t.xl - s.xl) * a;
-        r.yt = s.yt + (t.yt - s.yt) * a;
+        vmove(&r.xl, ox * a);
+        vmove(&r.yt, -oy * a);
         return r;
     }
-    double px = (t.xl - s.xl) / dd, py = (s.yt - t.yt) / dd; /* fixed screen point */
+    double px = ox / dd, py = oy / dd; /* fixed screen point */
     r.d = exp(log(s.d) + (log(t.d) - log(s.d)) * a);
-    r.xl = s.xl + px * (s.d - r.d);
-    r.yt = s.yt - py * (s.d - r.d);
+    vmove(&r.xl, px * (s.d - r.d));
+    vmove(&r.yt, -py * (s.d - r.d));
     return r;
 }
 
@@ -741,7 +776,7 @@ static void node_set_valid(node_t *n, int all)
    the strip uncovered at the edge has to be computed again (mtx held). */
 static void node_shift(node_t *n, int sx, int sy)
 {
-    n->v.xl += sx * n->v.d; n->v.yt -= sy * n->v.d;
+    vmove(&n->v.xl, sx * n->v.d); vmove(&n->v.yt, -sy * n->v.d);
     if (!n->img || !n->rx) return;
     int ax = abs(sx), w = W - ax;
     for (int k = 0; k < H; k++) {
@@ -769,11 +804,12 @@ static void node_shift(node_t *n, int sx, int sy)
 
 /* the whole-pixel shift (sx,sy) of keyframe view p (new xl = xl + sx*d, new
    yt = yt - sy*d) that is smallest in each direction and puts xl in
-   [xlo,xhi] and yt in [ylo,yhi]; 0 if no whole-pixel position fits */
+   [xlo,xhi] and yt in [ylo,yhi], all given relative to p's own xl and yt;
+   0 if no whole-pixel position fits */
 static int fit_shift(view_t p, double xlo, double xhi, double ylo, double yhi, int *sx, int *sy)
 {
-    double lox = (xlo - p.xl) / p.d, hix = (xhi - p.xl) / p.d;
-    double loy = (p.yt - yhi) / p.d, hiy = (p.yt - ylo) / p.d;
+    double lox = xlo / p.d, hix = xhi / p.d;
+    double loy = -yhi / p.d, hiy = -ylo / p.d;
     const double tol = 1e-6;
     double fx = lox > tol ? ceil(lox - tol) : hix < -tol ? floor(hix + tol) : 0;
     double fy = loy > tol ? ceil(loy - tol) : hiy < -tol ? floor(hiy + tol) : 0;
@@ -825,14 +861,16 @@ static void path_pan(view_t nv)
     for (int i = m - 1; i >= 0; i--) {
         node_t *n = nodes[i];
         view_t p = n->v;
-        /* where p may be so that it contains c: xl in [xa, xb], yt in [ya, yb] */
-        double xa = c.xl + W * c.d - W * p.d, xb = c.xl, ya = c.yt, yb = c.yt - H * c.d + H * p.d;
+        /* where p may be so that it contains c: xl in [xa, xb], yt in [ya, yb]
+           (relative to p) */
+        double cx = vdx(c.xl, p.xl), cy = vdx(c.yt, p.yt);
+        double xa = cx + W * c.d - W * p.d, xb = cx, ya = cy, yb = cy - H * c.d + H * p.d;
         int sx, sy;
         if (!fit_shift(p, xa, xb, ya, yb, &sx, &sy)) {
             /* less than a pixel of room (a start node just above c): no
                whole-pixel position fits, place it exactly and recompute it */
-            n->v.xl = fmin(fmax(p.xl, xa), xb);
-            n->v.yt = fmin(fmax(p.yt, ya), yb);
+            vmove(&n->v.xl, fmin(fmax(0, xa), xb));
+            vmove(&n->v.yt, fmin(fmax(0, ya), yb));
             if (n->rx) node_set_valid(n, 0);
         } else if (sx != 0 || sy != 0)
             node_shift(n, sx, sy);
@@ -890,9 +928,11 @@ static void path_extend_fwd(view_t va, double sa, view_t vb)
             node_t *o = old[i];
             if (!o || fabs(o->s - l) > 1e-9) continue;
             old[i] = NULL;
-            double d = o->v.d;
-            double xlo = fmax(P.xl, vb.xl - W * (d - vb.d)), xhi = fmin(vb.xl, P.xl + W * (P.d - d));
-            double ylo = fmax(vb.yt, P.yt - H * (P.d - d)), yhi = fmin(P.yt, vb.yt + H * (d - vb.d));
+            double d = o->v.d;   /* bounds relative to o */
+            double Px = vdx(P.xl, o->v.xl), Py = vdx(P.yt, o->v.yt);
+            double Vx = vdx(vb.xl, o->v.xl), Vy = vdx(vb.yt, o->v.yt);
+            double xlo = fmax(Px, Vx - W * (d - vb.d)), xhi = fmin(Vx, Px + W * (P.d - d));
+            double ylo = fmax(Vy, Py - H * (P.d - d)), yhi = fmin(Py, Vy + H * (d - vb.d));
             int sx, sy;
             if (!fit_shift(o->v, xlo, xhi, ylo, yhi, &sx, &sy) || abs(sx) >= W || abs(sy) >= H) {
                 node_free(o); continue; /* nothing to keep */
@@ -932,14 +972,36 @@ static void path_extend_back(view_t vn)
     path_insert(node_new(sn, vn, 1));
 }
 
+/* keep the keyframe images within --history-mb: drop those farthest from
+   the current level s.  Their nodes stay on the path as plain vertices, so
+   zooming back there renders the screen afresh instead of showing them. */
+static void hist_trim_locked(double s)  /* mtx held */
+{
+    while (hist_bytes > hist_max) {
+        node_t *far = NULL;
+        for (int i = 0; i < nnodes; i++)
+            if (nodes[i]->img && (!far || fabs(nodes[i]->s - s) > fabs(far->s - s))) far = nodes[i];
+        if (!far || fabs(far->s - s) < 3) break; /* keep the ones around s anyway */
+        free(far->img); far->img = NULL; hist_bytes -= (size_t)W * H * 3;
+        free(far->done); far->done = NULL;
+        free(far->rx); far->rx = NULL;
+        far->need = 0; far->ndone = 0; far->complete = 0; far->rev++;
+    }
+}
+
+static void hist_trim(double s)
+{
+    SDL_LockMutex(mtx);
+    hist_trim_locked(s);
+    SDL_UnlockMutex(mtx);
+}
+
 /* restrict v to lie inside outer (keeps the path nested) */
 static view_t clamp_inside(view_t v, view_t o)
 {
-    double maxx = o.xl + W * (o.d - v.d), miny = o.yt - H * (o.d - v.d);
-    if (v.xl < o.xl) v.xl = o.xl;
-    if (v.xl > maxx) v.xl = maxx;
-    if (v.yt > o.yt) v.yt = o.yt;
-    if (v.yt < miny) v.yt = miny;
+    double rx = vdx(v.xl, o.xl), ry = vdx(v.yt, o.yt), mx = W * (o.d - v.d), my = H * (o.d - v.d);
+    if (rx < 0 || rx > mx) { v.xl = o.xl; vmove(&v.xl, fmin(fmax(rx, 0), mx)); }
+    if (ry > 0 || ry < -my) { v.yt = o.yt; vmove(&v.yt, fmin(fmax(ry, -my), 0)); }
     return v;
 }
 
@@ -1002,13 +1064,14 @@ static void draw_keyframes(SDL_Renderer *ren, view_t v, const job_t *j)
         /* which open cells does the copy touch, which does it fill? */
         const view_t tv = tcache[t].v;
         const uint16_t *rx = tcache[t].rx;
-        double k = tv.d / v.d, ox = (tv.xl - v.xl) / v.d, oy = (v.yt - tv.yt) / v.d;
+        double a, b, q;
+        if (!view_in(tv, v, &a, &b, &q)) continue;
         int adds = 0;
         for (int y = 0; y < H;) {
             int x0 = rx[2 * y], x1 = rx[2 * y + 1], e = y + 1;
             while (e < H && rx[2 * e] == x0 && rx[2 * e + 1] == x1) e++;
-            double X0 = fmax(ox + x0 * k, 0), X1 = fmin(ox + x1 * k, W);
-            double Y0 = fmax(oy + y * k, 0), Y1 = fmin(oy + e * k, H);
+            double X0 = fmax((x0 - a) / q, 0), X1 = fmin((x1 - a) / q, W);
+            double Y0 = fmax((y - b) / q, 0), Y1 = fmin((e - b) / q, H);
             y = e;
             if (!(x1 > x0 && X0 < X1 && Y0 < Y1)) continue;
             int ca = (int)(X0 / cw), cb = (int)ceil(X1 / cw), ra = (int)(Y0 / ch), rb = (int)ceil(Y1 / ch);
@@ -1077,17 +1140,21 @@ static double zoom_pct = 20;       /* zoom step per wheel notch, percent */
    mandel_sdl starts exactly there and mandel renders the same picture */
 static void print_cmd(const job_t *j)
 {
-    char sh[64], extra[160] = "";
+    char sh[64], extra[256] = "";
     if (j->shade && j->prec != PREC_FLOAT) snprintf(sh, sizeof sh, " --shade %s --de-px %g", shadename[j->shade], j->de_px);
     else snprintf(sh, sizeof sh, " --shade off");
     int n = 0;
     if (hue0 != 1000 || hstep != 70 || bright != 255 || dark != 255)
         n += snprintf(extra + n, sizeof extra - n, " --hue0 %d --hstep %d --bright %d --dark %d", hue0, hstep, bright, dark);
     if (iter_lv != 7.0) n += snprintf(extra + n, sizeof extra - n, " --iter-double %g", iter_lv);
+    if (iter_max != 1000000) n += snprintf(extra + n, sizeof extra - n, " --iter-max %d", iter_max);
     if (zoom_pct != 20) snprintf(extra + n, sizeof extra - n, " --zoom %g", zoom_pct);
-    char prm[512];
-    snprintf(prm, sizeof prm, "--x %.17g --y %.17g --width %.17g --size %dx%d --iter %d%s%s%s",
-             j->v.xl + j->v.d * W / 2, j->v.yt - j->v.d * H / 2, j->v.d * W, W, H, iter_at(j->maxit, j->v),
+    char xs[800], ys[800], ws[64], prm[2048];
+    fmt_coord(xs, sizeof xs, hp_addd(j->v.xl, j->v.d * W / 2, DSH), j->v.d);
+    fmt_coord(ys, sizeof ys, hp_addd(j->v.yt, -j->v.d * H / 2, DSH), j->v.d);
+    fmt_scaled(ws, sizeof ws, j->v.d * W, 17);
+    snprintf(prm, sizeof prm, "--x %s --y %s --width %s --size %dx%d --iter %d%s%s%s",
+             xs, ys, ws, W, H, iter_at(j->maxit, j->v),
              j->prec == PREC_X87 ? " --x87" : j->prec == PREC_FLOAT ? " --float" : "", sh, extra);
     printf("./mandel_sdl %s\n./mandel %s --ss 2 -o out.png\n", prm, prm);
     fflush(stdout);
@@ -1097,11 +1164,14 @@ static void usage(void)
 {
     fprintf(stderr,
         "usage: mandel_sdl [options]\n"
-        "  --x X --y Y         centre (default -0.5 0)\n"
+        "  --x X --y Y         centre (default -0.5 0), any number of digits\n"
         "  --width S           visible complex width (default 3.5, or fits height 3)\n"
+        "                      With --double, zooming goes on to about 1e-590 wide,\n"
+        "                      using perturbation beyond the precision of double\n"
         "  --iter N            max iterations at the home view (default 1000)\n"
         "  --iter-double L     ... doubling every L zoom levels (factor 2 each;\n"
-        "                      default 7, 0 = fixed); capped at 65534\n"
+        "                      default 7, 0 = fixed), up to\n"
+        "  --iter-max N        ... at most N (default 1000000; up to 2147483645)\n"
         "  --zoom PCT          zoom step per wheel notch in percent (default 20)\n"
         "  --double | --float | --x87   iteration precision (default --double)\n"
         "  --shade M           dark|light|off: fade pixels closer to the set than\n"
@@ -1110,21 +1180,25 @@ static void usage(void)
         "  --de-px F           distance threshold in pixels (default 1)\n"
         "  --hue0 H --hstep S --bright B --dark D   palette (default 1000 70 255 255)\n"
         "  --size WxH          windowed with W x H pixels instead of full screen\n"
+        "  --history-mb N      RAM for the zoom history's keyframes (default 2048)\n"
         "`p` and `s` print these parameters for a view; mandel takes them too.\n");
     exit(1);
 }
 
 int main(int argc, char **argv)
 {
-    double cx = -0.5, cy = 0, width = 0, de_px = 1.0;
+    hp_t cx = hp_from_d(-0.5, 0), cy = hp_from_d(0, 0);
+    double width = 0, de_px = 1.0;   /* width: scaled */
     int maxit = 1000, prec = PREC_DOUBLE, win_w = 0, win_h = 0, shade = SHADE_LIGHT;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
-        if (!strcmp(a, "--x")) cx = arg_double(a, ARG);
-        else if (!strcmp(a, "--y")) cy = arg_double(a, ARG);
-        else if (!strcmp(a, "--width")) width = arg_double(a, ARG);
-        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        if (!strcmp(a, "--x")) cx = arg_hp(a, ARG);
+        else if (!strcmp(a, "--y")) cy = arg_hp(a, ARG);
+        else if (!strcmp(a, "--width")) width = arg_width(a, ARG);
+        else if (!strcmp(a, "--history-mb")) hist_max = (size_t)arg_long(a, ARG, 64, 1 << 24) << 20;
+        else if (!strcmp(a, "--iter")) maxit = (int)arg_long(a, ARG, 1, MAXIT_MAX);
+        else if (!strcmp(a, "--iter-max")) iter_max = (int)arg_long(a, ARG, 1, MAXIT_MAX);
         else if (!strcmp(a, "--iter-double")) iter_lv = arg_double(a, ARG);
         else if (!strcmp(a, "--zoom")) zoom_pct = arg_double(a, ARG);
         else if (!strcmp(a, "--double")) prec = PREC_DOUBLE;
@@ -1152,6 +1226,7 @@ int main(int argc, char **argv)
     if (!(de_px > 0)) { fprintf(stderr, "--de-px must be > 0\n"); return 1; }
     if (!(iter_lv >= 0 && iter_lv < 1e6)) { fprintf(stderr, "--iter-double must be >= 0\n"); return 1; }
     if (width < 0) { fprintf(stderr, "--width must be > 0\n"); return 1; }
+    if (width > 0 && log2(width) - DSH - log2(16384) < -DEEP_MAX_E) { fprintf(stderr, "--width: too deep\n"); return 1; }
     {
         /* started from the Finder (Mandel.app) the working directory is "/",
            where `s` cannot save: use the Pictures folder there */
@@ -1196,11 +1271,11 @@ int main(int argc, char **argv)
     set_size(ren, nw, nh);
     fprintf(stderr, "render size %dx%d (%.2f px per window unit), %s kernels\n", W, H, pxscale, simd_name());
 
+    /* the home view: the start view given, else the whole set */
     view_t home;
-    {
-        double d = width > 0 ? width / W : fmax(3.5 / W, 3.0 / H);
-        home.d = d; home.xl = cx - d * W / 2; home.yt = cy + d * H / 2;
-    }
+    home.d = width > 0 ? width / W : ldexp(fmax(3.5 / W, 3.0 / H), DSH);
+    home.xl = hp_addd(cx, -home.d * W / 2, DSH);
+    home.yt = hp_addd(cy, home.d * H / 2, DSH);
     job_t job = { home, maxit, prec, H / 2, shade, de_px, 0 };
     view_t disp = home;  /* display view, animates toward job.v */
     dref = home.d;
@@ -1230,15 +1305,15 @@ int main(int argc, char **argv)
                 pxscale = ww > 0 ? (double)nw / ww : 1.0;
                 if (nw > 0 && nh > 0 && (nw != W || nh != H)) {
                     /* keep center and scale; re-fit the home view */
-                    double xc = job.v.xl + job.v.d * W / 2, yc = job.v.yt - job.v.d * H / 2;
-                    double hx = home.xl + home.d * W / 2, hy = home.yt - home.d * H / 2;
+                    hp_t xc = hp_addd(job.v.xl, job.v.d * W / 2, DSH), yc = hp_addd(job.v.yt, -job.v.d * H / 2, DSH);
+                    hp_t hx = hp_addd(home.xl, home.d * W / 2, DSH), hy = hp_addd(home.yt, -home.d * H / 2, DSH);
                     stop_thread();
                     path_remove_from(0);   /* keyframe images have the old size */
                     set_size(ren, nw, nh);
-                    job.v.xl = xc - job.v.d * W / 2; job.v.yt = yc + job.v.d * H / 2;
+                    job.v.xl = hp_addd(xc, -job.v.d * W / 2, DSH); job.v.yt = hp_addd(yc, job.v.d * H / 2, DSH);
                     disp = job.v;
-                    if (width <= 0) home.d = fmax(3.5 / W, 3.0 / H);
-                    home.xl = hx - home.d * W / 2; home.yt = hy + home.d * H / 2;
+                    if (width <= 0) home.d = ldexp(fmax(3.5 / W, 3.0 / H), DSH);
+                    home.xl = hp_addd(hx, -home.d * W / 2, DSH); home.yt = hp_addd(hy, home.d * H / 2, DSH);
                     dref = home.d; /* keyframes stay at whole levels relative to home */
                     path_reset(job.v); s_tgt = s_of(job.v);
                     changed = 1;
@@ -1248,12 +1323,22 @@ int main(int argc, char **argv)
                 switch (e.key.key) {
                 case SDLK_ESCAPE: case SDLK_Q: running = 0; break;
                 case SDLK_PLUS: case SDLK_EQUALS: case SDLK_KP_PLUS:
-                    if (job.maxit * 2 < (int)INSIDE) { job.maxit *= 2; changed = 1; } break;
+                    if (job.maxit <= MAXIT_MAX / 2) { job.maxit *= 2; changed = 1; } break;
                 case SDLK_MINUS: case SDLK_KP_MINUS:
                     if (job.maxit > 1) { job.maxit /= 2; changed = 1; } break;
                 case SDLK_1: job.prec = PREC_DOUBLE; changed = 1; break;
-                case SDLK_2: job.prec = PREC_FLOAT; changed = 1; break;
-                case SDLK_3: job.prec = PREC_X87; changed = 1; break;
+                case SDLK_2: case SDLK_3: {
+                    /* float and x87 can't go as deep as double (perturbation) */
+                    int p = e.key.key == SDLK_2 ? PREC_FLOAT : PREC_X87;
+                    hp_t tcx, tcy;
+                    double mag;
+                    view_centre(&job.v, W, H, 1, &tcx, &tcy, &mag);
+                    if (job.v.d < ldexp(mag * (p == PREC_FLOAT ? 1.2e-7 : 2.2e-16), DSH)) {
+                        printf("%s: too deep for this view, zoom out first\n", p == PREC_FLOAT ? "float" : "x87");
+                        fflush(stdout); break;
+                    }
+                    job.prec = p; changed = 1; break;
+                }
                 case SDLK_R: job.v = home; path_reset(home); s_tgt = s_of(home); changed = 1; break;
                 case SDLK_C: job.shade = (job.shade + 1) % 3; changed = 1; break;
                 case SDLK_LEFTBRACKET: job.de_px /= 1.5; changed = 1; break;
@@ -1270,9 +1355,20 @@ int main(int argc, char **argv)
                     }
                     job_t pj = { .v = pub_view, .maxit = pub_maxit, .prec = pub_prec,
                                  .shade = pub_shade, .de_px = pub_de_px };
-                    char name[256];
-                    snprintf(name, sizeof name, "mandel%+.17g%+.17g_w%.6g_i%d.png",
-                             pj.v.xl + pj.v.d * W / 2, pj.v.yt - pj.v.d * H / 2, pj.v.d * W, iter_at(pj.maxit, pj.v));
+                    /* the file name has the centre rounded to double (the
+                       exact one, maybe hundreds of digits, is printed) */
+                    char name[256], ws[48], hs[16] = "";
+                    hp_t scx = hp_addd(pj.v.xl, pj.v.d * W / 2, DSH), scy = hp_addd(pj.v.yt, -pj.v.d * H / 2, DSH);
+                    fmt_scaled(ws, sizeof ws, pj.v.d * W, 6);
+                    if (view_deep(PREC_DOUBLE, pj.v.d, 1.0)) {
+                        /* there %.17g does not tell nearby views apart: add a
+                           hash of the exact centre */
+                        uint64_t hsh = 1469598103934665603ull;
+                        for (int k = 0; k < HP_N; k++) hsh = (hsh ^ scx.l[k] ^ scy.l[k] * 31) * 1099511628211ull;
+                        snprintf(hs, sizeof hs, "_%08x", (unsigned)(hsh ^ hsh >> 32));
+                    }
+                    snprintf(name, sizeof name, "mandel%+.17g%+.17g_w%s%s_i%d.png",
+                             hp_to_d(scx, 0), hp_to_d(scy, 0), ws, hs, iter_at(pj.maxit, pj.v));
                     save_png(name, pix, W, H);
                     SDL_UnlockMutex(mtx);
                     print_cmd(&pj);
@@ -1302,11 +1398,13 @@ int main(int argc, char **argv)
                         double f = exp2(nodes[0]->s - (s_tgt + step));
                         /* no further out than 4x the home view: nothing to see, and
                            every level would cost another keyframe */
-                        double dmax = 4 * fmax(3.5 / W, 3.0 / H);
+                        double dmax = ldexp(4 * fmax(3.5 / W, 3.0 / H), DSH);
                         if (b.d * f > dmax) f = dmax / b.d;
                         if (f <= 1 + 1e-9) break;
-                        double x = b.xl + mx * b.d, y = b.yt - my * b.d;
-                        view_t nv = { x - mx * b.d * f, y + my * b.d * f, b.d * f };
+                        view_t nv = b;
+                        nv.d = b.d * f;
+                        vmove(&nv.xl, mx * (b.d - nv.d));
+                        vmove(&nv.yt, -my * (b.d - nv.d));
                         path_extend_back(nv);
                         s_tgt = nodes[0]->s;
                         job.v = nv;
@@ -1314,18 +1412,25 @@ int main(int argc, char **argv)
                 } else {
                     view_t tv = path_view(s_tgt);
                     double nd = tv.d * exp2(-step);
-                    /* don't zoom past the precision of the arithmetic (x87 too: c is a
-                       double).  The set's boundary has |c| >= 0.25, so near the origin
-                       there is nothing to resolve: a floor of 1 bounds the depth (and
-                       the history) to about 44 levels */
-                    double mag = fmax(1.0, fmax(fabs(tv.xl + tv.d * W / 2), fabs(tv.yt - tv.d * H / 2)));
-                    double lim = mag * (job.prec == PREC_FLOAT ? 1.2e-7 : 2.2e-16);
+                    /* don't zoom past the precision of the arithmetic: for double
+                       (perturbation) that of the 2048-bit coordinates, for float and
+                       x87 that of c as a double.  The set's boundary has |c| >= 0.25,
+                       so near the origin there is nothing to resolve: a floor of 1
+                       bounds the depth (x87: about 44 levels) */
+                    hp_t tcx, tcy;
+                    double mag;
+                    view_centre(&tv, W, H, 1, &tcx, &tcy, &mag);
+                    double lim = job.prec == PREC_DOUBLE ? ldexp(1, DSH - DEEP_MAX_E)
+                               : ldexp(mag * (job.prec == PREC_FLOAT ? 1.2e-7 : 2.2e-16), DSH);
                     if (nd < lim) nd = lim;
                     if (nd >= tv.d * (1 - 1e-9)) break;
                     /* the point under the pointer *as currently displayed* stays put,
                        but the new view must lie inside the current one (nested path) */
-                    double x = disp.xl + mx * disp.d, y = disp.yt - my * disp.d;
-                    view_t nv = clamp_inside((view_t){ x - mx * nd, y + my * nd, nd }, tv);
+                    view_t nv = disp;
+                    nv.d = nd;
+                    vmove(&nv.xl, mx * (disp.d - nd));
+                    vmove(&nv.yt, -my * (disp.d - nd));
+                    nv = clamp_inside(nv, tv);
                     path_extend_fwd(tv, s_tgt, nv);
                     s_tgt = s_of(nv);
                     job.v = nv;
@@ -1345,7 +1450,7 @@ int main(int argc, char **argv)
                     /* panning follows the pointer directly: shift both views */
                     double dx = e.motion.xrel * pxscale, dy = e.motion.yrel * pxscale;
                     pan_dx += dx * disp.d; pan_dy += dy * disp.d;
-                    disp.xl -= dx * disp.d; disp.yt += dy * disp.d;
+                    vmove(&disp.xl, -dx * disp.d); vmove(&disp.yt, dy * disp.d);
                     changed = panned = 1;
                 }
                 break;
@@ -1358,18 +1463,20 @@ int main(int argc, char **argv)
                uncovered at the edge; pan_raw keeps the exact position, so slow
                drags still move */
             if (!pan_valid || memcmp(&job.v, &pan_last, sizeof job.v)) pan_raw = job.v;
-            pan_raw.xl -= pan_dx; pan_raw.yt += pan_dy;
+            vmove(&pan_raw.xl, -pan_dx); vmove(&pan_raw.yt, pan_dy);
             pan_dx = pan_dy = 0;
             job.v = pan_raw;
             if (cur_gen_tex >= 0 && fabs(cur_view.d - job.v.d) <= 1e-9 * job.v.d) {
                 job.v.d = cur_view.d;
-                job.v.xl = cur_view.xl + round((job.v.xl - cur_view.xl) / job.v.d) * job.v.d;
-                job.v.yt = cur_view.yt + round((job.v.yt - cur_view.yt) / job.v.d) * job.v.d;
+                double ox = round(vdx(job.v.xl, cur_view.xl) / job.v.d), oy = round(vdx(job.v.yt, cur_view.yt) / job.v.d);
+                job.v.xl = cur_view.xl; vmove(&job.v.xl, ox * job.v.d);
+                job.v.yt = cur_view.yt; vmove(&job.v.yt, oy * job.v.d);
             }
             pan_last = job.v; pan_valid = 1;
             path_pan(job.v); s_tgt = s_of(job.v); /* keeps the coarser keyframes */
         }
         if (changed) {
+            hist_trim(s_tgt);
             job.focus_row = (int)mouse_y;
             job.bg_node = 0;
             fg_gen = submit(&job);
@@ -1419,6 +1526,7 @@ int main(int argc, char **argv)
                 node_set_valid(n, 1);
                 n->maxit = pub_maxit; n->prec = pub_prec; n->shade = pub_shade; n->de_px = pub_de_px;
             }
+            hist_trim_locked(s_tgt);
         }
         /* render thread idle: fill the next missing keyframe in the background */
         node_t *bgn = (thread_idle && taken_gen == req_gen) ? next_keyframe(s_tgt, &job) : NULL;
@@ -1429,6 +1537,9 @@ int main(int argc, char **argv)
                 node_set_valid(bgn, 0);
                 bgn->maxit = job.maxit; bgn->prec = job.prec; bgn->shade = job.shade; bgn->de_px = job.de_px;
             }
+            /* within --history-mb: this one goes again if it is the farthest */
+            hist_trim_locked(s_tgt);
+            if (bgn && !bgn->img) bgn = NULL;
         }
         SDL_UnlockMutex(mtx);
         if (bgn) {
@@ -1462,11 +1573,19 @@ int main(int argc, char **argv)
                 if (nodes[i]->need) { nk++; nk_done += nodes[i]->complete && node_params_match(nodes[i], &job); }
             int bg_busy = !thread_idle || taken_gen != req_gen;
             SDL_UnlockMutex(mtx);
-            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%.3g  zoom=%.3gx  iter=%d  %s%s%s  shade=%s  "
+            hp_t tcx, tcy;
+            double mag;
+            char ws[48], zs[48];
+            view_centre(&job.v, W, H, 1, &tcx, &tcy, &mag);
+            tcx = hp_addd(job.v.xl, job.v.d * W / 2, DSH); /* the centre as `p` prints it */
+            tcy = hp_addd(job.v.yt, -job.v.d * H / 2, DSH);
+            fmt_scaled(ws, sizeof ws, job.v.d * W, 3);
+            fmt_pow2(zs, sizeof zs, log2(home.d) - log2(job.v.d));
+            snprintf(t, sizeof t, "mandel  x=%.15g y=%.15g  width=%s  zoom=%sx  iter=%d  %s%s%s%s  shade=%s  "
                      "history %d/%d levels %.0f MB  %s",
-                     job.v.xl + job.v.d * W / 2, job.v.yt - job.v.d * H / 2, job.v.d * W,
-                     home.d / job.v.d, iter_at(job.maxit, job.v), precname[job.prec],
+                     hp_to_d(tcx, 0), hp_to_d(tcy, 0), ws, zs, iter_at(job.maxit, job.v), precname[job.prec],
                      job.prec == PREC_X87 ? "" : "/", job.prec == PREC_X87 ? "" : simd_name(),
+                     view_deep(job.prec, job.v.d, mag) ? " perturbation" : "",
                      job.prec == PREC_FLOAT ? "n/a" : shadename[job.shade],
                      nk_done, nk, hist_bytes / 1048576.0, busy ? "rendering..." : "");
             if (!busy) snprintf(t + strlen(t), sizeof t - strlen(t), "%.2fs", last_time);

@@ -61,8 +61,11 @@
 #endif
 #endif
 
-#define INSIDE 0xFFFFu
-typedef uint16_t itype;
+/* escape counts: 32 bit, so deep zooms can use millions of iterations.
+   maxit is an int and at most MAXIT_MAX (the loops count in int). */
+#define INSIDE 0xFFFFFFFFu
+#define MAXIT_MAX 2147483645   /* maxit + 2 still fits in an int */
+typedef uint32_t itype;
 
 /* ------------------------------------------------------------------ */
 /* iteration kernels                                                   */
@@ -183,7 +186,7 @@ TGT_AVX512 static void row_avx512_d(double x1, double d, long u0, int n, double 
         }
         UNROLL
         for (int j = 0; j < UD; j++)
-            _mm_storeu_si128((__m128i *)(out + i + 8 * j), _mm256_cvtepi32_epi16(res[j]));
+            _mm256_storeu_si256((__m256i *)(out + i + 8 * j), res[j]);
     }
     if (i < n) row_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i);
 }
@@ -235,7 +238,7 @@ TGT_AVX512 static void row_avx512_f(double x1, double d, long u0, int n, double 
         }
         UNROLL
         for (int j = 0; j < UF; j++)
-            _mm256_storeu_si256((__m256i *)(out + i + 16 * j), _mm512_cvtepi32_epi16(res[j]));
+            _mm512_storeu_si512((void *)(out + i + 16 * j), res[j]);
     }
     if (i < n) row_scalar_f(x1, d, u0 + i, n - i, y, maxit, out + i);
 }
@@ -438,7 +441,7 @@ static void row_neon_d(double x1, double d, long u0, int n, double y, int maxit,
         for (int j = 0; j < UN; j += 2) {
             uint64x2_t r0 = vbslq_u64(act[j], inside, cnt[j]);
             uint64x2_t r1 = vbslq_u64(act[j + 1], inside, cnt[j + 1]);
-            vst1_u16(out + i + 2 * j, vmovn_u32(vcombine_u32(vmovn_u64(r0), vmovn_u64(r1))));
+            vst1q_u32(out + i + 2 * j, vcombine_u32(vmovn_u64(r0), vmovn_u64(r1)));
         }
     }
     if (i < n) row_scalar_d(x1, d, u0 + i, n - i, y, maxit, out + i);
@@ -485,7 +488,7 @@ static void row_neon_f(double x1, double d, long u0, int n, double y, int maxit,
         }
         UNROLL
         for (int j = 0; j < UNF; j++)
-            vst1_u16(out + i + 4 * j, vmovn_u32(vbslq_u32(act[j], inside, cnt[j])));
+            vst1q_u32(out + i + 4 * j, vbslq_u32(act[j], inside, cnt[j]));
     }
     if (i < n) row_scalar_f(x1, d, u0 + i, n - i, y, maxit, out + i);
 }
@@ -517,6 +520,29 @@ static uint32_t ucolor(long hue, int dark, int bright)
     return ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | (uint32_t)rgb[2];
 }
 
+/* the colour of each escape count: ucolor(hue0 + n*hstep) repeats after
+   1530/gcd(hstep, 1530) counts (its hue is taken modulo 6*255), so a table
+   of one period serves any count; counts >= maxit (and INSIDE) are black */
+typedef struct {
+    uint32_t c[6 * 255];
+    unsigned period;
+    itype maxit;
+} palette_t;
+
+static void palette_init(palette_t *p, long hue0, long hstep, int dark, int bright, int maxit)
+{
+    long a = labs(hstep) % 1530, b = 1530;
+    while (a) { long t = b % a; b = a; a = t; }  /* b = gcd(hstep, 1530) */
+    p->period = (unsigned)(1530 / b);
+    p->maxit = (itype)maxit;
+    for (unsigned n = 0; n < p->period; n++) p->c[n] = ucolor(hue0 + (long)n * hstep, dark, bright);
+}
+
+static inline uint32_t palette_get(const palette_t *p, itype n)
+{
+    return n >= p->maxit ? 0 : p->c[n % p->period];
+}
+
 /* ------------------------------------------------------------------ */
 /* small helpers shared by both programs                               */
 
@@ -527,7 +553,7 @@ static void *xmalloc(size_t n)
     return p;
 }
 
-static void *xcalloc(size_t n, size_t m)
+static __attribute__((unused)) void *xcalloc(size_t n, size_t m)
 {
     void *p = calloc(n ? n : 1, m ? m : 1);
     if (!p) { fprintf(stderr, "out of memory (%zu x %zu bytes)\n", n, m); exit(1); }
@@ -730,7 +756,7 @@ TGT_AVX512 static void row_de_avx512_d(double x1, double d, long u0, int n, doub
         }
         UNROLL
         for (int j = 0; j < UD; j++) {
-            _mm_storeu_si128((__m128i *)(out + i + 8 * j), _mm256_cvtepi32_epi16(res[j]));
+            _mm256_storeu_si256((__m256i *)(out + i + 8 * j), res[j]);
             double rr[8], dd[8];
             _mm512_storeu_pd(rr, r2[j]);
             _mm512_storeu_pd(dd, d2[j]);
@@ -871,7 +897,7 @@ static void row_de_neon_d(double x1, double d, long u0, int n, double y, int max
         for (int j = 0; j < UN; j += 2) {
             uint64x2_t r0 = vbslq_u64(act[j], inside, cnt[j]);
             uint64x2_t r1 = vbslq_u64(act[j + 1], inside, cnt[j + 1]);
-            vst1_u16(out + i + 2 * j, vmovn_u32(vcombine_u32(vmovn_u64(r0), vmovn_u64(r1))));
+            vst1q_u32(out + i + 2 * j, vcombine_u32(vmovn_u64(r0), vmovn_u64(r1)));
         }
         for (int l = 0; l < 2 * UN; l++) {
             int o = i + l;

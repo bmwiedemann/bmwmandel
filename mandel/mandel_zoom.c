@@ -17,7 +17,10 @@
 /*
  * mandel_zoom.c - render a video zooming smoothly from the overview (the home
  * view of mandel_sdl) into the point --x/--y, down to --depth percent (default
- * 90) of the deepest zoom double precision resolves, or to --width.
+ * 90) of the deepest zoom the digits of --x/--y resolve (at least as deep as
+ * double precision would reach), or to --width.  --x/--y may have hundreds of
+ * digits: deep frames use perturbation (mandel_deep.h), with the target
+ * itself as the preferred reference point.
  *
  * It takes the view parameters of mandel and mandel_sdl, so the line their
  * `p`/`s` print gives a zoom into that view.  Every frame is rendered in full
@@ -34,7 +37,7 @@
  * during the first few levels and stays there.
  *
  * The iteration count follows the zoom as in mandel_sdl: --iter at the
- * overview, doubling every --iter-double levels, capped at 65534.
+ * overview, doubling every --iter-double levels, capped at --iter-max.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -52,7 +55,7 @@
 #include <omp.h>
 #endif
 
-#include "mandel_core.h"
+#include "mandel_deep.h"
 
 enum { SHADE_OFF, SHADE_DARK, SHADE_LIGHT };
 
@@ -68,9 +71,12 @@ static void usage(void)
     fprintf(stderr,
         "usage: mandel_zoom --x X --y Y [options] -o out.webm\n"
         "  --x X --y Y         the point to zoom into (ends at the screen centre)\n"
-        "  --depth PCT         final zoom in percent of the deepest that double\n"
-        "                      precision resolves, in zoom levels (default 90)\n"
-        "  --width S           final complex width instead of --depth\n"
+        "  --depth PCT         final zoom in percent of the deepest the digits of\n"
+        "                      --x/--y resolve (a pixel the size of their last\n"
+        "                      digit, at least the limit of double precision), in\n"
+        "                      zoom levels (default 90)\n"
+        "  --width S           final complex width instead of --depth (down to\n"
+        "                      about 1e-590)\n"
         "  --size WxH          frame size (default 1920x1080)\n"
         "  --fps F             frames per second (default 30)\n"
         "  --duration T        seconds (default 30)\n"
@@ -80,7 +86,8 @@ static void usage(void)
         "                      2 reduces the shimmer of fine detail, 4x the time)\n"
         "  --iter N            max iterations at the overview (default 1000)\n"
         "  --iter-double L     ... doubling every L zoom levels (default 7, 0 =\n"
-        "                      fixed); capped at 65534\n"
+        "                      fixed), up to\n"
+        "  --iter-max N        ... at most N (default 1000000; up to 2147483645)\n"
         "  --shade M           dark|light|off: fade pixels closer to the set than\n"
         "                      --de-px pixels to black/white (default light)\n"
         "  --de-px F           distance threshold in pixels (default 1)\n"
@@ -164,8 +171,11 @@ static FILE *open_ffmpeg(const char *out, int W, int H, double fps, int codec, i
 
 int main(int argc, char **argv)
 {
-    double tx = NAN, ty = NAN, end_width = 0, depth = 90, fps = 30, duration = 30, ease = 1;
+    hp_t tx = hp_from_d(0, 0), ty = tx;
+    int have_x = 0, have_y = 0, res_x = 0, res_y = 0;   /* decimal exponent of the last digit */
+    double end_width = 0, depth = 90, fps = 30, duration = 30, ease = 1;  /* end_width: scaled */
     double iter_lv = 7, de_px = 1;
+    int iter_max = 1000000;
     int W = 1920, H = 1080, ss = 1, maxit0 = 1000, shade = SHADE_LIGHT, codec = -1, q = -1;
     int hue0 = 1000, hstep = 70, bright = 255, dark = 255;
     const char *outname = NULL;
@@ -174,9 +184,9 @@ int main(int argc, char **argv)
         const char *a = argv[i];
 #define ARG (i + 1 < argc ? argv[++i] : (usage(), ""))
         char tail;
-        if (!strcmp(a, "--x")) tx = arg_double(a, ARG);
-        else if (!strcmp(a, "--y")) ty = arg_double(a, ARG);
-        else if (!strcmp(a, "--width")) end_width = arg_double(a, ARG);
+        if (!strcmp(a, "--x")) { tx = arg_hp_res(a, ARG, &res_x); have_x = 1; }
+        else if (!strcmp(a, "--y")) { ty = arg_hp_res(a, ARG, &res_y); have_y = 1; }
+        else if (!strcmp(a, "--width")) end_width = arg_width(a, ARG);
         else if (!strcmp(a, "--depth")) depth = arg_double(a, ARG);
         else if (!strcmp(a, "--size")) {
             if (sscanf(ARG, "%dx%d%c", &W, &H, &tail) != 2 || W < 2 || H < 2 || W > 16384 || H > 16384) {
@@ -187,7 +197,8 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--duration")) duration = arg_double(a, ARG);
         else if (!strcmp(a, "--ease")) ease = arg_double(a, ARG);
         else if (!strcmp(a, "--ss")) ss = (int)arg_long(a, ARG, 1, 16);
-        else if (!strcmp(a, "--iter")) maxit0 = (int)arg_long(a, ARG, 1, INSIDE - 1);
+        else if (!strcmp(a, "--iter")) maxit0 = (int)arg_long(a, ARG, 1, MAXIT_MAX);
+        else if (!strcmp(a, "--iter-max")) iter_max = (int)arg_long(a, ARG, 1, MAXIT_MAX);
         else if (!strcmp(a, "--iter-double")) iter_lv = arg_double(a, ARG);
         else if (!strcmp(a, "--shade")) {
             const char *p = ARG;
@@ -213,7 +224,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-o")) outname = ARG;
         else usage();
     }
-    if (isnan(tx) || isnan(ty) || !outname) usage();
+    if (!have_x || !have_y || !outname) usage();
     if (!(fps > 0 && fps <= 1000)) { fprintf(stderr, "--fps must be in (0, 1000]\n"); return 1; }
     if (!(duration > 0)) { fprintf(stderr, "--duration must be > 0\n"); return 1; }
     if (!(depth > 0 && depth <= 100)) { fprintf(stderr, "--depth must be in (0, 100]\n"); return 1; }
@@ -224,15 +235,24 @@ int main(int argc, char **argv)
     if (codec < 0) codec = ends_with(outname, ".webp") ? C_WEBP : C_AV1;
     if (q > (codec == C_WEBP ? 100 : codec == C_H264 ? 51 : 63)) { fprintf(stderr, "--q out of range for this codec\n"); return 1; }
 
-    /* the overview: mandel_sdl's home view */
-    const double hx = -0.5, hy = 0, d0 = fmax(3.5 / W, 3.0 / H);
-    /* deepest zoom: as in mandel_sdl, a pixel of mag * 2.2e-16 (near the
-       origin there is nothing to resolve, hence the floor of 1) */
-    const double mag = fmax(1.0, fmax(fabs(tx), fabs(ty)));
-    const double lmax = log2(d0 / (mag * 2.2e-16));
-    const double lend = end_width > 0 ? log2(d0 * W / end_width) : lmax * depth / 100;
+    /* the overview: mandel_sdl's home view (d0 scaled, as all sizes below) */
+    const hp_t hx = hp_from_d(-0.5, 0), hy = hp_from_d(0, 0);
+    const double d0 = ldexp(fmax(3.5 / W, 3.0 / H), DSH);
+    /* deepest zoom: a pixel the size of the last digit given for the target,
+       but at least as deep as double precision resolves, as in mandel_sdl
+       (a pixel of mag * 2.2e-16; near the origin there is nothing to
+       resolve, hence the floor of 1), and at most the 2048-bit limit */
+    const double mag = fmax(1.0, fmax(fabs(hp_to_d(tx, 0)), fabs(hp_to_d(ty, 0))));
+    const double lhp = log2(d0) - DSH + DEEP_MAX_E;   /* deepest possible level */
+    /* the finer of the two: a coordinate given with few digits (0, 0.5) is
+       usually exact */
+    double lmax = fmax(log2(d0) - DSH - log2(mag * 2.2e-16), log2(d0) - DSH - fmin(res_x, res_y) * log2(10));
+    if (lmax > lhp) lmax = lhp;
+    const double lend = end_width > 0 ? log2(d0) + log2(W) - log2(end_width) : lmax * depth / 100;
     if (!(lend > 0)) { fprintf(stderr, "the final view is not deeper than the overview\n"); return 1; }
-    if (lend > lmax + 1e-9) fprintf(stderr, "warning: zooming past the precision of double (%.1f > %.1f levels)\n", lend, lmax);
+    if (lend > lhp + 1e-9) { fprintf(stderr, "--width: too deep (%.1f > %.1f levels)\n", lend, lhp); return 1; }
+    if (lend > lmax + 1e-9)
+        fprintf(stderr, "warning: zooming past the precision of the --x/--y given (%.1f > %.1f levels)\n", lend, lmax);
 
     const long nframes = lround(duration * fps);
     if (nframes < 2) { fprintf(stderr, "need at least 2 frames\n"); return 1; }
@@ -241,13 +261,16 @@ int main(int argc, char **argv)
     const double v = lend / (T - ease);   /* levels per second at full speed */
 
     simd_level();
-    const rowfn_t rowfn = pick_rowfn(PREC_DOUBLE);
-    const rowdefn_t rowde = shade ? pick_rowdefn(PREC_DOUBLE) : NULL;
+    char wbuf[64];
+    fmt_scaled(wbuf, sizeof wbuf, ldexp(d0 * W * exp2(-(lend - floor(lend))), -(int)floor(lend)), 3);
     fprintf(stderr, "%ldx%d -> %dx%d @ %g fps, %ld frames (%g s), zoom to level %.2f of %.2f "
-            "(width %.3g), ss=%d, double %s\n", (long)W * ss, H * ss, W, H, fps, nframes, nframes / fps,
-            lend, lmax, d0 * W * exp2(-lend), ss, simd_name());
+            "(width %s), ss=%d, double %s\n", (long)W * ss, H * ss, W, H, fps, nframes, nframes / fps,
+            lend, lmax, wbuf, ss, simd_name());
+    static refcache_t rc;
+    const hp_t target[2] = { tx, ty };
+    int was_deep = 0;
 
-    uint32_t *palette = xcalloc(INSIDE + 1, sizeof(uint32_t));
+    palette_t palette;
     uint8_t *frame = xmalloc((size_t)W * H * 3);
 
     FILE *out;
@@ -267,16 +290,32 @@ int main(int argc, char **argv)
         else if (t < ease) s = v * t * t / (2 * ease);
         else if (t > T - ease) { double r = T - t; s = lend - v * r * r / (2 * ease); }
         else s = v * (t - ease / 2);
-        double d = d0 * exp2(-s), k = exp2(-s);
+        /* 2^-s in two parts: s goes beyond the exponent range of a double */
+        const double si = floor(s), kf = exp2(-(s - si));
+        double d = ldexp(d0 * kf, -(int)si);
         /* the target's offset from the centre halves with every level */
-        double cx = tx + (hx - tx) * k, cy = ty + (hy - ty) * k;
-        double xl = cx - d * W / 2, yt = cy + d * H / 2;
-        int maxit = iter_lv > 0 ? (int)fmin(lround(maxit0 * exp2(s / iter_lv)), INSIDE - 1) : maxit0;
+        hp_t cx = hp_addd(tx, ldexp(hp_diff(hx, tx) * kf, -(int)si), DSH);
+        hp_t cy = hp_addd(ty, ldexp(hp_diff(hy, ty) * kf, -(int)si), DSH);
+        double itf = iter_lv > 0 ? maxit0 * exp2(s / iter_lv) : maxit0;
+        if (itf < maxit0) itf = maxit0;   /* an --iter above --iter-max stays */
+        int maxit = itf < iter_max ? (int)lround(itf) : maxit0 > iter_max ? maxit0 : iter_max;
 
-        for (int n = 0; n <= (int)INSIDE; n++)
-            palette[n] = n >= maxit ? 0 : ucolor((long)hue0 + (long)n * hstep, dark, bright);
+        palette_init(&palette, hue0, hstep, dark, bright, maxit);
 
-        const double ds = d / ss, x1 = xl - c * ds, inv_thr = 1.0 / (de_px * d);
+        /* the sample grid: sample row j*ss + b at yt - (j*ss + b) * ds */
+        const double ds = d / ss;
+        view_t vw;
+        vw.d = ds;
+        vw.xl = hp_addd(hp_addd(cx, -d * W / 2, DSH), -c * ds, DSH);
+        vw.yt = hp_addd(hp_addd(cy, d * H / 2, DSH), c * ds, DSH);
+        frame_t fr;
+        frame_init(&fr, &vw, SW, H * ss, 1, maxit, PREC_DOUBLE, shade, de_px * ss, &rc, target, NULL, NULL);
+        if (fr.deep && !was_deep) {
+            char desc[160];
+            frame_desc(desc, sizeof desc, &fr);
+            fprintf(stderr, "\rframe %ld: from here on %s\n", f + 1, desc);
+        }
+        was_deep = fr.deep;
 #pragma omp parallel
         {
             itype *it = xmalloc(sizeof(itype) * SW);
@@ -286,13 +325,11 @@ int main(int argc, char **argv)
             for (int j = 0; j < H; j++) {
                 memset(acc, 0, sizeof(uint32_t) * 3 * W);
                 for (int b = 0; b < ss; b++) {
-                    double y = yt - ((double)j * ss + b - c) * ds;
-                    if (rowde) rowde(x1, ds, 0, SW, y, maxit, it, wt, inv_thr);
-                    else rowfn(x1, ds, 0, SW, y, maxit, it);
+                    frame_row(&fr, (long)j * ss + b, 0, SW, it, wt);
                     for (int u = 0; u < SW; u++) {
-                        uint32_t col = palette[it[u]];
+                        uint32_t col = palette_get(&palette, it[u]);
                         unsigned r = col >> 16 & 255, g = col >> 8 & 255, bl = col & 255;
-                        if (rowde && it[u] < maxit && wt[u] < 255) {
+                        if (fr.de && it[u] < (itype)maxit && wt[u] < 255) {
                             unsigned w = wt[u];
                             if (shade == SHADE_DARK) { r = r * w / 255; g = g * w / 255; bl = bl * w / 255; }
                             else { unsigned kk = 255 * (255 - w); r = (r * w + kk) / 255; g = (g * w + kk) / 255; bl = (bl * w + kk) / 255; }
@@ -326,6 +363,6 @@ int main(int argc, char **argv)
         }
         fprintf(stderr, "wrote %s\n", outname);
     }
-    free(palette); free(frame);
+    free(frame);
     return 0;
 }
